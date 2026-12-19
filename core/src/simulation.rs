@@ -73,6 +73,9 @@ pub enum SimulationError {
 
     #[error("Consensus mismatch: {0}")]
     ConsensusMismatch(String),
+
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
 }
 
 impl SimulationError {
@@ -5162,5 +5165,27 @@ fn parse_trailing_number(s: &str) -> Option<u64> {
         .take_while(|c| c.is_ascii_digit())
         .collect();
     digits.parse().ok()
+}
+
+/// Resolve the effective `source_account` for a simulation request.
+///
+/// The authenticated user's account (derived from JWT claims) is authoritative.
+/// If the caller also supplied a `source_account` in the request body, it must
+/// match the authenticated account exactly; otherwise a `Forbidden` error is
+/// returned so callers cannot impersonate another user or leak their fee
+/// history. The claim-derived account is always returned for use in simulation
+/// and profiling results.
+pub fn resolve_source_account(
+    authenticated_account: &str,
+    requested_source_account: Option<&str>,
+) -> Result<String, SimulationError> {
+    if let Some(requested) = requested_source_account {
+        if requested != authenticated_account {
+            return Err(SimulationError::Forbidden(
+                "source_account does not match the authenticated account".to_string(),
+            ));
+        }
+    }
+    Ok(authenticated_account.to_string())
 }
 

@@ -2,7 +2,9 @@
 
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Download, Loader2 } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
 import { debugError } from '../lib/debugUtils';
+import { fetchProfile } from '../lib/api';
 import {
   buildMetrics,
   overallPercent,
@@ -21,7 +23,12 @@ interface NutritionLabelProps extends NutritionResources {
   limits?: Partial<NutritionResources>;
   /** Contract function the reading belongs to, shown as the serving size. */
   functionName?: string;
+  /** Contract/profile identifier used to key the cached profile query. */
+  contractId?: string;
 }
+
+/** Profile responses are cached for 60 seconds so tab switches reuse them. */
+const PROFILE_STALE_TIME_MS = 60_000;
 
 /**
  * Bar colours per severity band. A real nutrition label is monochrome, so
@@ -67,8 +74,23 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
   cost_stroops,
   limits,
   functionName,
+  contractId,
 }) => {
   const labelRef = useRef<HTMLDivElement>(null);
+
+  // Cached profile query: keyed by the contract/profile identifier so that
+  // remounting the label (e.g. switching tabs) within the stale window serves
+  // the cached response instead of issuing a duplicate network request.
+  const {
+    data: profileData,
+    isLoading: profileLoading,
+    isError: profileError,
+  } = useQuery({
+    queryKey: ['profile', contractId],
+    queryFn: () => fetchProfile(contractId as string),
+    enabled: Boolean(contractId),
+    staleTime: PROFILE_STALE_TIME_MS,
+  });
   const [expanded, setExpanded] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -83,11 +105,12 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
         // memory between repeated simulation runs) never produces a negative
         // bar or percentage in the label.
         sanitizeResources({
-          cpu_instructions,
-          ram_bytes,
-          ledger_read_bytes,
-          ledger_write_bytes,
-          transaction_size_bytes,
+          cpu_instructions: cpu_instructions ?? profileData?.cpu_instructions,
+          ram_bytes: ram_bytes ?? profileData?.ram_bytes,
+          ledger_read_bytes: ledger_read_bytes ?? profileData?.ledger_read_bytes,
+          ledger_write_bytes: ledger_write_bytes ?? profileData?.ledger_write_bytes,
+          transaction_size_bytes:
+            transaction_size_bytes ?? profileData?.transaction_size_bytes,
         }),
         limits,
       ),
@@ -98,6 +121,7 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
       ledger_write_bytes,
       transaction_size_bytes,
       limits,
+      profileData,
     ],
   );
 
@@ -166,6 +190,23 @@ export const NutritionLabel: React.FC<NutritionLabelProps> = ({
       setExportingPdf(false);
     }
   }, [metrics, functionName, cost_stroops]);
+
+  if (profileLoading) {
+    return (
+      <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+        <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+        Loading nutrition label...
+      </div>
+    );
+  }
+
+  if (profileError) {
+    return (
+      <div role="alert" className="text-xs text-[#cf222e]">
+        Could not load the nutrition label profile.
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-2">

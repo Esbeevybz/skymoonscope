@@ -1,7 +1,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, log, Address, Env, String, Vec,
+    contracterror, contractimpl, contracttype, log, Address, Env, String, Vec,
 };
 
 /// Granular pause types using bitmask for efficient storage
@@ -21,6 +21,8 @@ impl PauseType {
     pub const STAKE: u32 = 1 << 7;
     /// Pause borrow / flash loan operations
     pub const BORROW: u32 = 1 << 8;
+    /// Pause claim rewards operations
+    pub const CLAIM_REWARDS: u32 = 1 << 9;
 
     /// Pause reward claim operations
     pub const CLAIM_REWARDS: u32 = 1 << 9;
@@ -881,31 +883,6 @@ impl EmergencyGuardTrait for DefaultEmergencyGuard {
         Ok(())
     }
 
-    /// Unpause a specific operation (any single admin can do this)
-    fn unpause(env: &Env, admin: Address, operation: u32) -> Result<(), GuardError> {
-        admin.require_auth();
-        if !EmergencyGuard::is_admin_internal(env, &admin) {
-            return Err(GuardError::Unauthorized);
-        }
-        Self::set_pause_state(env, operation, false)
-    }
-
-    /// Unpause all operations (any single admin can do this)
-    fn unpause_all(env: &Env, admin: Address) -> Result<(), GuardError> {
-        admin.require_auth();
-        if !EmergencyGuard::is_admin_internal(env, &admin) {
-            return Err(GuardError::Unauthorized);
-        }
-        let pause_state = PauseType::new(0);
-        env.storage()
-            .instance()
-            .set(&GuardDataKey::PauseState, &pause_state);
-
-        log!(env, "All operations unpaused");
-        Ok(())
-    }
-
-    /// Emergency pause all operations (requires guardian multi-sig approval)
     fn emergency_pause_all(env: &Env, approvers: Vec<Address>) -> Result<(), GuardError> {
         EmergencyGuard::check_guardian_multi_sig(env, &approvers)?;
 
@@ -1042,7 +1019,7 @@ impl EmergencyGuardTrait for DefaultEmergencyGuard {
     ) -> Result<(), GuardError> {
         EmergencyGuard::check_multi_sig(env, &approvers)?;
 
-        let mut admins = Self::get_admins(env);
+        let admins = Self::get_admins(env);
         let threshold = Self::get_threshold(env);
 
         let mut found = false;
@@ -1156,8 +1133,6 @@ pub trait EmergencyGuardTrait {
     fn check_not_paused(env: &Env, operation: u32) -> Result<(), GuardError>;
     fn get_pause_state(env: &Env) -> u32;
     fn set_pause_state(env: &Env, operation: u32, paused: bool) -> Result<(), GuardError>;
-    fn unpause(env: &Env, admin: Address, operation: u32) -> Result<(), GuardError>;
-    fn unpause_all(env: &Env, admin: Address) -> Result<(), GuardError>;
     fn emergency_pause_all(env: &Env, approvers: Vec<Address>) -> Result<(), GuardError>;
     fn resume_all(env: &Env, approvers: Vec<Address>) -> Result<(), GuardError>;
     fn init_guard(env: &Env, admins: Vec<Address>, threshold: u32) -> Result<(), GuardError>;

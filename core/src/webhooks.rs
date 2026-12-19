@@ -27,6 +27,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const SIGNATURE_HEADER: &str = "x-Sky Moon Scope-signature";
 pub const DELIVERY_HEADER: &str = "x-Sky Moon Scope-delivery";
 pub const TIMESTAMP_HEADER: &str = "x-Sky Moon Scope-timestamp";
+pub const JSON_CONTENT_TYPE: &str = "application/json";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ContractSubscription {
@@ -159,6 +160,63 @@ struct DeliveryPayload<'a> {
     event: &'a ContractEvent,
 }
 
+/// Environment variable controlling whether `source_account` fields in event
+/// payloads are replaced with a hash before delivery. Defaults to `true`.
+pub const REDACT_SOURCE_ACCOUNT_ENV: &str = "WEBHOOK_REDACT_SOURCE_ACCOUNT";
+
+/// Returns whether source-account redaction is enabled. Defaults to `true`
+/// when the environment variable is unset or unparseable.
+pub fn redact_source_account_enabled() -> bool {
+    std::env::var(REDACT_SOURCE_ACCOUNT_ENV)
+        .ok()
+        .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(true)
+}
+
+/// Hashes a source account identifier so webhook consumers never receive the
+/// raw PII value.
+pub fn hash_source_account(account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(account.as_bytes());
+    format!("sha256:{}", hex::encode(digest))
+}
+
+/// Recursively replaces any `source_account` string field in a JSON value with
+/// its hash. Non-string values are left untouched.
+fn redact_source_accounts(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(account)) = map.get("source_account") {
+                let hashed = hash_source_account(account);
+                map.insert("source_account".to_string(), Value::String(hashed));
+            }
+            for child in map.values_mut() {
+                redact_source_accounts(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_source_accounts(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns a copy of the event with `source_account` fields redacted when
+/// redaction is enabled.
+fn event_for_delivery(event: &ContractEvent, redact: bool) -> ContractEvent {
+    let mut event = event.clone();
+    if redact {
+        redact_source_accounts(&mut event.payload);
+    }
+    event
+}
+
 #[derive(Clone, Default)]
 pub struct SubscriptionRegistry {
     subscriptions: Arc<RwLock<HashMap<Uuid, ContractSubscription>>>,
@@ -228,6 +286,35 @@ pub enum WebhookError {
     DeliveryFailed { attempts: u32, reason: String },
     #[error("event rejected by contract bytecode verification: {0}")]
     BytecodeUnverified(String),
+    #[error("unsupported webhook content type: {0}")]
+    UnsupportedMediaType(String),
+    #[error("invalid webhook payload: {0}")]
+    InvalidPayload(String),
+}
+
+/// Returns `true` when the supplied `Content-Type` header value denotes JSON.
+///
+/// Parameters (e.g. `application/json; charset=utf-8`) are tolerated, but the
+/// media type itself must be exactly `application/json`.
+pub fn is_json_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .map(|media_type| media_type.trim().eq_ignore_ascii_case(JSON_CONTENT_TYPE))
+        .unwrap_or(false)
+}
+
+/// Validates the `Content-Type` header of an inbound webhook request and
+/// deserialises the body as JSON without panicking on malformed input.
+pub fn parse_webhook_payload<T: serde::de::DeserializeOwned>(
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<T, WebhookError> {
+    let content_type = content_type.unwrap_or_default();
+    if !is_json_content_type(content_type) {
+        return Err(WebhookError::UnsupportedMediaType(content_type.to_string()));
+    }
+    serde_json::from_slice(body).map_err(|error| WebhookError::InvalidPayload(error.to_string()))
 }
 
 #[derive(Clone)]
@@ -340,10 +427,11 @@ async fn deliver(
     event: &ContractEvent,
 ) -> Result<(), WebhookError> {
     let delivery_id = Uuid::new_v4();
+    let redacted_event = event_for_delivery(event, redact_source_account_enabled());
     let body = serde_json::to_vec(&DeliveryPayload {
         delivery_id,
         subscription_id: subscription.id,
-        event,
+        event: &redacted_event,
     })?;
     let mut last_error = "delivery was not attempted".to_string();
     let mut attempts = 0;
@@ -354,7 +442,7 @@ async fn deliver(
         let signature = sign(&subscription.signing_secret, &timestamp, &body);
         let response = client
             .post(subscription.callback_url.clone())
-            .header("content-type", "application/json")
+            .header("content-type", JSON_CONTENT_TYPE)
             .header(DELIVERY_HEADER, delivery_id.to_string())
             .header(TIMESTAMP_HEADER, &timestamp)
             .header(SIGNATURE_HEADER, format!("sha256={signature}"))
@@ -617,6 +705,45 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("callback_url must use http or https"));
     }
 
+    #[test]
+    fn content_type_check_accepts_json_and_rejects_other_media_types() {
+        assert!(is_json_content_type("application/json"));
+        assert!(is_json_content_type("application/json; charset=utf-8"));
+        assert!(is_json_content_type("Application/JSON"));
+        assert!(!is_json_content_type("text/plain"));
+        assert!(!is_json_content_type("multipart/form-data; boundary=xyz"));
+        assert!(!is_json_content_type(""));
+    }
+
+    #[test]
+    fn parse_webhook_payload_rejects_multipart_and_plain_text() {
+        let multipart = b"--boundary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--boundary--";
+        let err = parse_webhook_payload::<Value>(
+            Some("multipart/form-data; boundary=boundary"),
+            multipart,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WebhookError::UnsupportedMediaType(_)));
+
+        let err = parse_webhook_payload::<Value>(Some("text/plain"), b"not json")
+            .unwrap_err();
+        assert!(matches!(err, WebhookError::UnsupportedMediaType(_)));
+
+        let err = parse_webhook_payload::<Value>(None, b"{}").unwrap_err();
+        assert!(matches!(err, WebhookError::UnsupportedMediaType(_)));
+    }
+
+    #[test]
+    fn parse_webhook_payload_reports_malformed_json_without_panicking() {
+        let err = parse_webhook_payload::<Value>(Some("application/json"), b"{not json")
+            .unwrap_err();
+        assert!(matches!(err, WebhookError::InvalidPayload(_)));
+
+        let parsed: Value =
+            parse_webhook_payload(Some("application/json"), br#"{"ok":true}"#).unwrap();
+        assert_eq!(parsed, json!({"ok": true}));
+    }
+
     #[tokio::test]
     async fn transient_failure_is_retried_with_a_valid_signature() {
         #[derive(Clone)]
@@ -640,6 +767,11 @@ mod tests {
                 .unwrap();
             assert!(verify(&state.secret, timestamp, &body, signature));
             assert!(headers.get(DELIVERY_HEADER).is_some());
+            let content_type = headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            assert!(is_json_content_type(content_type));
 
             if state.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 StatusCode::SERVICE_UNAVAILABLE

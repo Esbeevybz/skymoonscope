@@ -20,9 +20,11 @@ use soroban_sdk::xdr::{
     Preconditions, ReadXdr, SequenceNumber, SignatureHint, TimeBounds, TimePoint, Transaction,
     TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
 };
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use stellar_strkey::Strkey;
 use tokio::sync::RwLock;
 use utoipa::ToSchema;
@@ -35,6 +37,22 @@ const WEB_AUTH_DOMAIN: &str = "sky-moon-scope";
 const MAX_XDR_BYTES: usize = 4096;
 /// Redis key holding the current JWT token version counter.
 const TOKEN_VERSION_KEY: &str = "auth:token_version";
+
+/// Default number of failed challenge verifications from a single IP before
+/// that IP is temporarily locked out.
+pub const DEFAULT_MAX_FAILED_ATTEMPTS: u32 = 5;
+/// Default lockout duration applied once the failure threshold is reached.
+pub const DEFAULT_BLOCK_DURATION: Duration = Duration::from_secs(15 * 60);
+
+/// Per-IP failure tracking state used to throttle brute-force attempts.
+#[derive(Debug, Clone, Copy)]
+struct FailureState {
+    count: u32,
+    locked_until: Option<Instant>,
+}
+
+/// Mutex-protected map from client IP to failure state.
+type FailureMap = Arc<Mutex<HashMap<IpAddr, FailureState>>>;
 
 pub struct AuthState {
     pub encoding_key: EncodingKey,
@@ -151,6 +169,11 @@ impl AuthState {
             ));
         }
 
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
+        }
+
         let validation = Validation::new(Algorithm::RS256);
         let token_data = decode::<Claims>(token, &self.decoding_key, &validation)
             .map_err(|e| AppError::Unauthorized(format!("Invalid token: {e}")))?;
@@ -168,7 +191,40 @@ impl AuthState {
             ));
         }
 
-        Ok(())
+        if token_data.claims.sub.is_empty() {
+            return Err(AppError::Unauthorized(
+                "Token is missing a subject claim".into(),
+            ));
+        }
+
+        Ok(token_data.claims.sub)
+    }
+
+    /// Extracts a bearer token from an arbitrary header/metadata value (e.g. an
+    /// HTTP `Authorization` header or a gRPC metadata value) and validates it,
+    /// returning the authenticated account (the JWT `sub` claim).
+    ///
+    /// The value must be of the form `Bearer <token>` (case-insensitive scheme).
+    pub fn authenticate_bearer_value(&self, header_value: &str) -> Result<String, AppError> {
+        let value = header_value.trim();
+        if value.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
+        }
+
+        let (scheme, token) = value
+            .split_once(' ')
+            .ok_or_else(|| AppError::Unauthorized("Expected Bearer token".into()))?;
+
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(AppError::Unauthorized("Expected Bearer token".into()));
+        }
+
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
+        }
+
+        self.authenticate_token(token)
     }
 
     /// Validates a token and additionally requires the `admin` scope.
@@ -513,6 +569,34 @@ pub async fn challenge_handler(
     }))
 }
 
+/// Extracts the caller's IP address from forwarding headers when present,
+/// falling back to the peer address supplied by `ConnectInfo`.
+fn extract_client_ip(
+    headers: &axum::http::HeaderMap,
+    connect_info: Option<&SocketAddr>,
+) -> IpAddr {
+    if let Some(forwarded) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return forwarded;
+    }
+
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return real_ip;
+    }
+
+    connect_info
+        .map(|addr| addr.ip())
+        .unwrap_or(IpAddr::from([0, 0, 0, 0]))
+}
+
 #[utoipa::path(
     post,
     path = "/auth/verify",
@@ -520,12 +604,15 @@ pub async fn challenge_handler(
     responses(
         (status = 200, description = "JWT token issued", body = VerifyResponse),
         (status = 401, description = "Authentication failed"),
+        (status = 429, description = "Too many failed attempts"),
         (status = 503, description = "Verification paused for emergency maintenance")
     ),
     tag = "Auth"
 )]
 pub async fn verify_handler(
     Extension(state): Extension<Arc<AuthState>>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<axum::extract::ConnectInfo<SocketAddr>>,
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Json<VerifyResponse>, AppError> {
     if state.is_verification_paused() {
@@ -797,6 +884,58 @@ mod tests {
         let b64 = build_challenge_envelope(&state, &client).expect("challenge");
         let raw = BASE64.decode(&b64).expect("b64");
         assert!(raw.len() <= MAX_XDR_BYTES);
+    }
+
+    #[test]
+    fn five_failures_then_block() {
+        let state = test_state();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+
+        for _ in 0..4 {
+            assert!(!state.record_failed_attempt(ip));
+            assert!(!state.is_locked_out(ip));
+        }
+        assert!(state.record_failed_attempt(ip));
+        assert!(state.is_locked_out(ip));
+    }
+
+    #[test]
+    fn unblock_after_configured_duration() {
+        let state = test_state().with_rate_limit(2, Duration::from_millis(50));
+        let ip: IpAddr = "203.0.113.8".parse().unwrap();
+
+        assert!(!state.record_failed_attempt(ip));
+        assert!(state.record_failed_attempt(ip));
+        assert!(state.is_locked_out(ip));
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!state.is_locked_out(ip));
+    }
+
+    #[test]
+    fn threshold_and_duration_are_configurable() {
+        let state = test_state().with_rate_limit(3, Duration::from_secs(1));
+        assert_eq!(state.max_failed_attempts, 3);
+        assert_eq!(state.block_duration, Duration::from_secs(1));
+
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(!state.record_failed_attempt(ip));
+        assert!(!state.record_failed_attempt(ip));
+        assert!(state.record_failed_attempt(ip));
+        assert!(state.is_locked_out(ip));
+    }
+
+    #[test]
+    fn success_resets_failure_counter() {
+        let state = test_state();
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        for _ in 0..4 {
+            state.record_failed_attempt(ip);
+        }
+        state.record_success(ip);
+        assert!(!state.record_failed_attempt(ip));
+        assert!(!state.is_locked_out(ip));
     }
 
     #[test]
