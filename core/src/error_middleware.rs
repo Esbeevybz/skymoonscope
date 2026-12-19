@@ -11,7 +11,7 @@
 
 use axum::{
     extract::Request,
-    http::StatusCode,
+    http::{HeaderName, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -71,6 +71,24 @@ pub async fn error_sanitization_middleware(
                 .into_response()
         }
     };
+
+    // Ensure every 429 response carries a Retry-After header so clients can
+    // back off intelligently. If the handler already set one, respect it.
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        let mut response = response;
+        let has_retry_after = response
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER);
+        if !has_retry_after {
+            let retry_after_secs = crate::rpc_throttle::retry_after_seconds();
+            if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static("retry-after"), value);
+            }
+        }
+        return response;
+    }
 
     // Only intercept 5xx responses
     if !response.status().is_server_error() {

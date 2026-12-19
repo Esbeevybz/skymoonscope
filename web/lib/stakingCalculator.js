@@ -25,12 +25,26 @@ const DURATION_TIER_MULTIPLIERS = {
 };
 
 /**
+ * Coerce a value to a finite number, defaulting NaN/empty-string/non-finite values to 0.
+ *
+ * @param {*} value - Raw input value (may be a string from a form field)
+ * @param {number} [fallback=0] - Value used when coercion fails
+ * @returns {number} Finite number
+ */
+function toFiniteNumber(value, fallback = 0) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string' && value.trim() === '') return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+/**
  * Resolve compound frequency to periods per year.
  * Handles named string frequencies and direct numerical inputs.
  */
 function getCompoundFrequencyPeriods(frequency) {
   if (typeof frequency === 'number') {
-    return Math.max(0, frequency);
+    return Number.isFinite(frequency) ? Math.max(0, frequency) : 12;
   }
   if (typeof frequency === 'string') {
     const key = frequency.toLowerCase().trim();
@@ -113,10 +127,26 @@ function calculateStakingYield({
   enableInflationAdjustment = false,
   annualInflationRate = 3.0,
 } = {}) {
-  const P = Math.max(0, Number(depositAmount) || 0);
-  const months = Math.max(1, Number(lockDurationMonths) || 1);
+  const validationErrors = [];
+
+  const rawDeposit = toFiniteNumber(depositAmount, NaN);
+  if (Number.isNaN(rawDeposit)) {
+    validationErrors.push('depositAmount must be a valid number');
+  }
+  const P = Math.max(0, Number.isNaN(rawDeposit) ? 0 : rawDeposit);
+
+  const rawMonths = toFiniteNumber(lockDurationMonths, NaN);
+  if (Number.isNaN(rawMonths)) {
+    validationErrors.push('lockDurationMonths must be a valid number');
+  }
+  const months = Math.max(1, Number.isNaN(rawMonths) ? 1 : rawMonths);
   const t = months / 12; // Time in years
-  const baseApy = Math.max(0, Number(baseApyPercentage) || 0);
+
+  const rawBaseApy = toFiniteNumber(baseApyPercentage, NaN);
+  if (Number.isNaN(rawBaseApy)) {
+    validationErrors.push('baseApyPercentage must be a valid number');
+  }
+  const baseApy = Math.max(0, Number.isNaN(rawBaseApy) ? 0 : rawBaseApy);
 
   const multiplier = enableTierMultiplier ? getDurationTierMultiplier(months) : 1.0;
   const effectiveApyPercent = baseApy * multiplier;
@@ -141,7 +171,11 @@ function calculateStakingYield({
   const estimatedMonthlyYield = months > 0 ? totalInterest / months : 0;
 
   // Inflation adjustment (Fisher relation & real purchasing power discounting)
-  const inflationRate = Math.max(0, Number(annualInflationRate) || 0);
+  const rawInflationRate = toFiniteNumber(annualInflationRate, NaN);
+  if (Number.isNaN(rawInflationRate)) {
+    validationErrors.push('annualInflationRate must be a valid number');
+  }
+  const inflationRate = Math.max(0, Number.isNaN(rawInflationRate) ? 0 : rawInflationRate);
   const inflationDecimal = inflationRate / 100;
 
   // Real purchasing power: Real Balance = Balance / (1 + i)^t
@@ -204,10 +238,16 @@ function calculateStakingYield({
     });
   }
 
-  const threshold = stakeLockWarningThreshold !== null && stakeLockWarningThreshold !== undefined
-    ? Number(stakeLockWarningThreshold)
-    : null;
-  const showStakeLockWarning = threshold !== null && !Number.isNaN(threshold) && effectiveApyPercent < threshold;
+  let threshold = null;
+  if (stakeLockWarningThreshold !== null && stakeLockWarningThreshold !== undefined) {
+    const parsedThreshold = toFiniteNumber(stakeLockWarningThreshold, NaN);
+    if (Number.isNaN(parsedThreshold)) {
+      validationErrors.push('stakeLockWarningThreshold must be a valid number');
+    } else {
+      threshold = parsedThreshold;
+    }
+  }
+  const showStakeLockWarning = threshold !== null && effectiveApyPercent < threshold;
 
   const activeBalance = enableInflationAdjustment ? realTotalBalance : totalBalance;
   const activeInterest = enableInflationAdjustment ? realTotalInterest : totalInterest;
@@ -247,6 +287,9 @@ function calculateStakingYield({
     realEffectiveApyPercent: Number(realEffectiveApyPercent.toFixed(2)),
     realCompoundedApyPercent: Number(realCompoundedApy.toFixed(4)),
     isNegativeRealReturn,
+    // Validation metadata
+    isValid: validationErrors.length === 0,
+    validationErrors,
   };
 }
 
@@ -553,4 +596,5 @@ module.exports = {
   computeCompoundYieldRate,
   calculateCompoundedApy,
   getCompoundFrequencyPeriods,
+  toFiniteNumber,
 };
