@@ -71,6 +71,90 @@ impl Default for GasGolfingAnalyzer {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Single-pass instruction scan
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Aggregated, rule-relevant facts about a WASM binary, collected in a single
+/// linear pass over the bytes.  Every gas-golfing rule queries this structure
+/// instead of re-scanning the instruction stream, which keeps analysis O(n)
+/// rather than O(rules × n) (ISSUE-751).
+#[derive(Debug, Default)]
+struct WasmScan {
+    /// Number of `if` (0x04) opcodes.
+    if_count: usize,
+    /// Number of integer division/remainder opcodes (0x6D–0x70, 0x7F).
+    div_rem_count: usize,
+    /// Number of `memory.grow` sequences ([0x40, 0x00]).
+    memory_grow_count: usize,
+    /// Number of `call <low_index>` sequences (0x10 followed by 0x00–0x0F).
+    low_index_call_count: usize,
+    /// Whether an `i32.const 2; i32.mul` sequence ([0x41, 0x02, 0x6C]) occurs.
+    has_mul_by_small_const: bool,
+    /// Number of `block 0x40; loop 0x40` headers whose following 128-byte
+    /// window contains at least two `call` (0x10) instructions.
+    loops_with_invariant_work: usize,
+}
+
+impl WasmScan {
+    /// Build the scan with one pass over `wasm_bytes`.
+    fn new(wasm_bytes: &[u8]) -> Self {
+        let mut scan = WasmScan::default();
+        let n = wasm_bytes.len();
+
+        // Rolling window state so each byte is visited once.
+        let mut prev1: Option<u8> = None;
+        let mut prev2: Option<u8> = None;
+
+        for i in 0..n {
+            let b = wasm_bytes[i];
+
+            match b {
+                0x04 => scan.if_count += 1,
+                0x6D | 0x6E | 0x6F | 0x70 | 0x7F => scan.div_rem_count += 1,
+                _ => {}
+            }
+
+            // Two-byte patterns: [0x40, 0x00] and [0x10, <=0x0F].
+            if let Some(p) = prev1 {
+                if p == 0x40 && b == 0x00 {
+                    scan.memory_grow_count += 1;
+                }
+                if p == 0x10 && b <= 0x0F {
+                    scan.low_index_call_count += 1;
+                }
+            }
+
+            // Three-byte pattern: [0x41, 0x02, 0x6C].
+            if let Some(p2) = prev2 {
+                if p2 == 0x41 && prev1 == Some(0x02) && b == 0x6C {
+                    scan.has_mul_by_small_const = true;
+                }
+            }
+
+            // Four-byte loop header: block 0x40; loop 0x40.
+            if b == 0x40
+                && prev1 == Some(0x03)
+                && prev2 == Some(0x40)
+                && i >= 3
+                && wasm_bytes[i - 3] == 0x02
+            {
+                let body_end = (i + 1 + 128).min(n);
+                let body = &wasm_bytes[i + 1..body_end];
+                let call_count = body.iter().filter(|&&x| x == 0x10).count();
+                if call_count >= 2 {
+                    scan.loops_with_invariant_work += 1;
+                }
+            }
+
+            prev2 = prev1;
+            prev1 = Some(b);
+        }
+
+        scan
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Toolchain detection
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -162,12 +246,17 @@ impl GasGolfingAnalyzer {
         // with a `language_hint` and its example filtered accordingly.
         let toolchain = detect_toolchain(wasm_bytes);
 
+        // Single combined pass over the instruction stream.  Every rule below
+        // queries the precomputed `WasmScan` instead of re-scanning the bytes,
+        // keeping analysis linear in the size of the binary (ISSUE-751).
+        let scan = WasmScan::new(wasm_bytes);
+
         // Analyze WASM bytecode for common gas-heavy patterns
-        suggestions.extend(self.analyze_loop_patterns(wasm_bytes));
-        suggestions.extend(self.analyze_memory_patterns(wasm_bytes));
-        suggestions.extend(self.analyze_arithmetic_patterns(wasm_bytes));
-        suggestions.extend(self.analyze_storage_patterns(wasm_bytes));
-        suggestions.extend(self.analyze_branching_patterns(wasm_bytes));
+        suggestions.extend(self.analyze_loop_patterns(&scan));
+        suggestions.extend(self.analyze_memory_patterns(&scan));
+        suggestions.extend(self.analyze_arithmetic_patterns(&scan));
+        suggestions.extend(self.analyze_storage_patterns(&scan));
+        suggestions.extend(self.analyze_branching_patterns(&scan));
 
         // The embedded `code_example`s are Rust source snippets, so they are
         // irrelevant and misleading for contracts built with another Soroban
@@ -207,40 +296,12 @@ impl GasGolfingAnalyzer {
     /// (`0x10`) or a memory-grow (`0x40` after the loop header), which is a strong
     /// signal of non-trivial work being repeated.  Simple counter-only loops and
     /// iterator-based traversals are left unflagged.
-    fn analyze_loop_patterns(&self, wasm_bytes: &[u8]) -> Vec<GasGolfingSuggestion> {
+    fn analyze_loop_patterns(&self, scan: &WasmScan) -> Vec<GasGolfingSuggestion> {
         let mut suggestions = Vec::new();
-        let n = wasm_bytes.len();
 
-        // Scan for block+loop header, then inspect the following context window
-        // for repeated call or memory.grow instructions.
-        let mut loop_with_invariant_work = 0usize;
-
-        let mut i = 0;
-        while i + 3 < n {
-            // WASM: block <blocktype> loop <blocktype>
-            // 0x02 = block, 0x40 = empty blocktype, 0x03 = loop, 0x40 = empty blocktype
-            if wasm_bytes[i] == 0x02
-                && wasm_bytes[i + 1] == 0x40
-                && wasm_bytes[i + 2] == 0x03
-                && wasm_bytes[i + 3] == 0x40
-            {
-                // Look at up to 128 bytes of loop body for call (0x10) instructions
-                // or memory.grow (0x40) following a loop-level instruction — both of
-                // which indicate non-trivial per-iteration cost that may be invariant.
-                let body_end = (i + 4 + 128).min(n);
-                let body = &wasm_bytes[i + 4..body_end];
-
-                // A call instruction (0x10) inside the loop body suggests the
-                // loop is doing real work per iteration.  Two or more calls in
-                // the same loop body are a strong indicator of potentially
-                // hoistable invariant computation.
-                let call_count = body.iter().filter(|&&b| b == 0x10).count();
-                if call_count >= 2 {
-                    loop_with_invariant_work += 1;
-                }
-            }
-            i += 1;
-        }
+        // The count of loop headers whose body window contains 2+ calls was
+        // accumulated during the single combined pass.
+        let loop_with_invariant_work = scan.loops_with_invariant_work;
 
         if loop_with_invariant_work > 0 {
             suggestions.push(GasGolfingSuggestion {
@@ -283,22 +344,14 @@ impl GasGolfingAnalyzer {
     /// allocation proxy — opcode `0x40` followed by memory-index `0x00`.  A
     /// high count (> 8) indicates repeated dynamic growth and is a genuine
     /// gas concern.
-    fn analyze_memory_patterns(&self, wasm_bytes: &[u8]) -> Vec<GasGolfingSuggestion> {
+    fn analyze_memory_patterns(&self, scan: &WasmScan) -> Vec<GasGolfingSuggestion> {
         let mut suggestions = Vec::new();
 
-        // Count memory.grow occurrences.  In the WebAssembly binary format
         // `memory.grow` is the two-byte sequence [0x40, 0x00] — opcode 0x40
         // followed by the memory index immediate (always 0x00 for single-memory
-        // modules, which covers all current Soroban contracts).
-        //
-        // Note: 0x40 alone also appears as the empty blocktype in `block` and
-        // `loop` constructs, but those are followed by subsequent instructions
-        // rather than the 0x00 memory-index immediate, so the two-byte pattern
-        // [0x40, 0x00] is a reliable discriminator for memory.grow in practice.
-        let grow_count = wasm_bytes
-            .windows(2)
-            .filter(|w| w[0] == 0x40 && w[1] == 0x00)
-            .count();
+        // modules, which covers all current Soroban contracts).  The count was
+        // accumulated during the single combined pass.
+        let grow_count = scan.memory_grow_count;
 
         if grow_count > 8 {
             suggestions.push(GasGolfingSuggestion {
@@ -344,29 +397,16 @@ impl GasGolfingAnalyzer {
     /// i32.rem_u (0x70), i64.div_s (0x7F), i64.div_u (0x80), i64.rem_s (0x81),
     /// i64.rem_u (0x82).  We raise the threshold from 5 to 10 to avoid flagging
     /// contracts that simply contain a handful of legitimate divisions.
-    fn analyze_arithmetic_patterns(&self, wasm_bytes: &[u8]) -> Vec<GasGolfingSuggestion> {
+    fn analyze_arithmetic_patterns(&self, scan: &WasmScan) -> Vec<GasGolfingSuggestion> {
         let mut suggestions = Vec::new();
 
-        // Integer division/remainder opcodes (MVP WASM spec §A.1)
-        const DIV_REM_OPCODES: &[u8] = &[
-            0x6D, // i32.div_s
-            0x6E, // i32.div_u
-            0x6F, // i32.rem_s
-            0x70, // i32.rem_u
-            0x7F, // i64.div_s  (NOTE: also used as LEB continuation, so threshold is conservative)
-            // 0x80, 0x81, 0x82 are multi-byte in LEB128 contexts; omit to avoid false hits
-        ];
-
-        // Only count a byte as a division opcode if the preceding byte is a
-        // valid numeric instruction result type (i.e., it could be a value on
-        // the WASM operand stack).  We approximate this by requiring that the
-        // byte is NOT preceded by a section-header marker (0x00-0x0B range in
-        // the first two bytes of a section, which we cannot distinguish here).
-        // As a pragmatic safeguard we use a raised threshold of 10 rather than 5.
-        let div_count = wasm_bytes
-            .iter()
-            .filter(|&&b| DIV_REM_OPCODES.contains(&b))
-            .count();
+        // Integer division/remainder opcodes (MVP WASM spec §A.1) counted
+        // during the single combined pass:
+        //   0x6D i32.div_s, 0x6E i32.div_u, 0x6F i32.rem_s, 0x70 i32.rem_u,
+        //   0x7F i64.div_s (NOTE: also used as LEB continuation, so the
+        //   threshold is conservative; 0x80-0x82 are omitted to avoid false
+        //   hits).
+        let div_count = scan.div_rem_count;
 
         if div_count > 10 {
             suggestions.push(GasGolfingSuggestion {
@@ -389,8 +429,8 @@ impl GasGolfingAnalyzer {
         }
 
         // Look for multiplication by small constants that could be shifts
-        // (i32.const <n> followed by i32.mul 0x6C)
-        if wasm_bytes.windows(3).any(|w| w == [0x41, 0x02, 0x6C]) {
+        // (i32.const <n> followed by i32.mul 0x6C) — detected in the pass.
+        if scan.has_mul_by_small_const {
             suggestions.push(GasGolfingSuggestion {
                 pattern_type: "multiplication_optimization".to_string(),
                 description: "Multiplication by small constant detected".to_string(),
@@ -427,17 +467,15 @@ impl GasGolfingAnalyzer {
     /// proxy for Soroban host function invocations and flag an elevated rate as
     /// a batching opportunity.  The threshold is raised to 20 to avoid flagging
     /// normal read-heavy contracts.
-    fn analyze_storage_patterns(&self, wasm_bytes: &[u8]) -> Vec<GasGolfingSuggestion> {
+    fn analyze_storage_patterns(&self, scan: &WasmScan) -> Vec<GasGolfingSuggestion> {
         let mut suggestions = Vec::new();
 
         // Count `call <n>` where n fits in one LEB128 byte (0x00–0x7F) and is
         // in the low range (0–15) that Soroban host functions typically occupy.
         // This is a heuristic: it will match any call to low-indexed imports,
         // which in a Soroban contract are predominantly host (storage) calls.
-        let storage_call_count = wasm_bytes
-            .windows(2)
-            .filter(|w| w[0] == 0x10 && w[1] <= 0x0F)
-            .count();
+        // The count was accumulated during the single combined pass.
+        let storage_call_count = scan.low_index_call_count;
 
         if storage_call_count > 20 {
             suggestions.push(GasGolfingSuggestion {
@@ -480,12 +518,12 @@ impl GasGolfingAnalyzer {
     /// number of `if` opcodes, not `if + else` combined.  We therefore count
     /// only `if` (`0x04`) bytes and use a threshold of 25 for the if count
     /// alone, which is equivalent to 50 in the old metric.
-    fn analyze_branching_patterns(&self, wasm_bytes: &[u8]) -> Vec<GasGolfingSuggestion> {
+    fn analyze_branching_patterns(&self, scan: &WasmScan) -> Vec<GasGolfingSuggestion> {
         let mut suggestions = Vec::new();
 
         // Count WASM `if` instructions (0x04) only — each `else` (0x05) is
-        // already accounted for by its paired `if`.
-        let if_count = wasm_bytes.iter().filter(|&&b| b == 0x04).count();
+        // already accounted for by its paired `if`.  Counted in the pass.
+        let if_count = scan.if_count;
 
         if if_count > 25 {
             suggestions.push(GasGolfingSuggestion {
@@ -840,6 +878,42 @@ mod tests {
         assert!(
             !branch_suggestions.is_empty(),
             "30 `if` opcodes should trigger branch_optimization"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Performance: single-pass analysis (ISSUE-751)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_analysis_of_100k_instructions_under_100ms() {
+        let analyzer = GasGolfingAnalyzer::new();
+
+        // Build a synthetic instruction stream of ~100k instructions mixing
+        // the patterns every rule looks for.
+        let mut wasm_bytes = Vec::with_capacity(400_000);
+        for i in 0..100_000u32 {
+            match i % 8 {
+                0 => wasm_bytes.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]), // loop header
+                1 => wasm_bytes.extend_from_slice(&[0x10, 0x05]),             // call low index
+                2 => wasm_bytes.extend_from_slice(&[0x40, 0x00]),             // memory.grow
+                3 => wasm_bytes.push(0x6D),                                   // i32.div_s
+                4 => wasm_bytes.push(0x04),                                   // if
+                5 => wasm_bytes.extend_from_slice(&[0x41, 0x02, 0x6C]),       // mul by 2
+                6 => wasm_bytes.extend_from_slice(&[0x20, 0x00]),             // local.get
+                _ => wasm_bytes.push(0x0B),                                   // end
+            }
+        }
+
+        let start = std::time::Instant::now();
+        let report = analyzer.analyze_wasm(&wasm_bytes, "perf_100k");
+        let elapsed = start.elapsed();
+
+        assert!(report.total_suggestions > 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "analysis of ~100k instructions took {:?}, expected < 100ms",
+            elapsed
         );
     }
 
