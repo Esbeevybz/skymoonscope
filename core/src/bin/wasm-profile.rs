@@ -41,6 +41,23 @@ struct Args {
     export_csv: Option<PathBuf>,
 }
 
+/// Soroban WASM upload limit: 128 KB.
+const WASM_UPLOAD_LIMIT_BYTES: usize = 128 * 1024;
+/// Warning threshold: 80% of the upload limit.
+const WASM_SIZE_WARNING_THRESHOLD: f64 = 0.8;
+
+fn report_wasm_size(size_bytes: usize) {
+    let percentage = (size_bytes as f64 / WASM_UPLOAD_LIMIT_BYTES as f64) * 100.0;
+    println!(
+        "WASM size: {size_bytes} bytes ({percentage:.2}% of 128 KB limit)"
+    );
+    if (size_bytes as f64) > WASM_UPLOAD_LIMIT_BYTES as f64 * WASM_SIZE_WARNING_THRESHOLD {
+        eprintln!(
+            "Warning: WASM binary size ({size_bytes} bytes, {percentage:.2}% of 128 KB limit) exceeds 80% of the 128 KB Soroban upload limit"
+        );
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let wasm_bytes = match fs::read(&args.wasm_file) {
@@ -50,6 +67,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(1);
         }
     };
+
+    report_wasm_size(wasm_bytes.len());
 
     let format = resolve_export_format(args.format, args.output.as_deref());
 
@@ -92,6 +111,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         previous_hash = current_hash;
         println!("\nWASM file changed; profiling again...");
+        report_wasm_size(current_bytes.len());
         if let Err(error) = run_profile_with_export(
             &args.wasm_file,
             current_bytes,

@@ -3,7 +3,10 @@
 use reqwest::header::HeaderMap;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -112,6 +115,28 @@ impl RpcThrottle {
         state.blocked_until = state.blocked_until.max(new_deadline);
         Some(delay)
     }
+
+    /// Returns the current blocked-until deadline as Unix milliseconds, or 0 if none.
+    pub fn deadline_ms(&self) -> u64 {
+        let throttle = self.method("");
+        let state = throttle
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = tokio::time::Instant::now();
+        let remaining = state.blocked_until.saturating_duration_since(now);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        now_ms.saturating_add(remaining.as_millis() as u64)
+    }
+
+    /// Returns the remaining seconds until the current retry window elapses,
+    /// clamped to be non-negative. Suitable for a `Retry-After` header value.
+    pub fn retry_after_seconds(&self) -> u64 {
+        retry_after_seconds_from_deadline(self.deadline_ms(), SystemTime::now())
+    }
 }
 
 pub fn retry_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
@@ -132,6 +157,32 @@ pub fn retry_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
         .ok()?;
     let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
     Some(Duration::from_secs(reset.saturating_sub(now)))
+}
+
+/// Compute the number of whole seconds until the rate-limit window resets,
+/// suitable for use as the value of a `Retry-After` response header.
+///
+/// Uses `Retry-After` when present, otherwise falls back to
+/// `x-ratelimit-reset`. The result is clamped to be non-negative.
+pub fn retry_after_seconds(headers: &HeaderMap, now: SystemTime) -> u64 {
+    retry_delay(headers, now)
+        .map(|delay| delay.as_secs())
+        .unwrap_or(0)
+}
+
+/// Compute the remaining seconds until the rate-limit window resets from the
+/// throttle's current deadline, clamped to be non-negative.
+pub fn retry_after_seconds_from_deadline(deadline_ms: u64, now: SystemTime) -> u64 {
+    if deadline_ms == 0 {
+        return 0;
+    }
+    let now_ms = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let remaining_ms = deadline_ms.saturating_sub(now_ms);
+    // Round up so clients never retry before the window actually resets.
+    remaining_ms.div_ceil(1000)
 }
 
 #[cfg(test)]
@@ -218,6 +269,49 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+
+    #[test]
+    fn retry_after_seconds_from_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("7"));
+        assert_eq!(retry_after_seconds(&headers, UNIX_EPOCH), 7);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static("110"));
+        assert_eq!(
+            retry_after_seconds(&headers, UNIX_EPOCH + Duration::from_secs(100)),
+            10
+        );
+        assert_eq!(
+            retry_after_seconds(&headers, UNIX_EPOCH + Duration::from_secs(120)),
+            0
+        );
+        assert_eq!(retry_after_seconds(&HeaderMap::new(), UNIX_EPOCH), 0);
+    }
+
+    #[test]
+    fn retry_after_seconds_from_deadline_clamps_and_rounds_up() {
+        assert_eq!(retry_after_seconds_from_deadline(0, UNIX_EPOCH), 0);
+        assert_eq!(
+            retry_after_seconds_from_deadline(1_500, UNIX_EPOCH),
+            2
+        );
+        assert_eq!(
+            retry_after_seconds_from_deadline(1_000, UNIX_EPOCH + Duration::from_secs(5)),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn throttle_exposes_retry_after_seconds() {
+        let throttle = RpcThrottle::default();
+        assert_eq!(throttle.retry_after_seconds(), 0);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        throttle.observe("simulateTransaction", &headers).await;
+        assert!(throttle.retry_after_seconds() >= 1);
     }
 }
 
