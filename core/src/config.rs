@@ -190,6 +190,14 @@ fn default_circuit_breaker_cooldown_secs() -> u64 {
     300
 }
 
+/// Whether the server is served exclusively over HTTPS (issue #757).
+///
+/// When `true`, responses include the `Strict-Transport-Security` header so
+/// browsers refuse to downgrade to plain HTTP.
+fn default_https_only() -> bool {
+    false
+}
+
 // ---------------------------------------------------------------------------
 // AppConfig struct
 // ---------------------------------------------------------------------------
@@ -207,6 +215,12 @@ pub struct AppConfig {
     /// Env: `SERVER_PORT` · Default: `8080`
     #[serde(default = "default_server_port")]
     pub server_port: u16,
+
+    /// When `true`, the server is served exclusively over HTTPS and all
+    /// responses carry the `Strict-Transport-Security` header (issue #757).
+    /// Env: `HTTPS_ONLY` · Default: `false`
+    #[serde(default = "default_https_only")]
+    pub https_only: bool,
 
     // --- Logging ---
 
@@ -616,6 +630,7 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
         .add_source(config::Environment::default())
         // ---- Compiled-in defaults (lowest priority) ----
         .set_default("server_port", default_server_port())?
+        .set_default("https_only", default_https_only())?
         .set_default("rust_log", default_rust_log())?
         .set_default("log_format_json", default_log_format_json())?
         .set_default("soroban_rpc_url", default_soroban_rpc_url())?
@@ -780,6 +795,7 @@ mod tests {
         // These keys must not be set by the outer test environment.
         let keys = vec![
             "SERVER_PORT",
+            "HTTPS_ONLY",
             "RUST_LOG",
             "SOROBAN_RPC_URL",
             "NETWORK_PASSPHRASE",
@@ -795,6 +811,7 @@ mod tests {
         let cfg = load_config().expect("load_config should succeed with defaults");
 
         assert_eq!(cfg.server_port, 8080);
+        assert!(!cfg.https_only);
         assert_eq!(cfg.rust_log, "info");
         assert_eq!(cfg.soroban_rpc_url, "https://soroban-testnet.stellar.org");
         assert_eq!(
@@ -804,6 +821,20 @@ mod tests {
         assert_eq!(cfg.database_url, "sqlite://Sky Moon Scope.db");
         assert_eq!(cfg.ledger_cache_ttl_secs, 300);
         assert!(!cfg.is_production());
+    }
+
+    #[test]
+    fn https_only_defaults_to_false_and_can_be_enabled_from_env() {
+        let _guard = EnvGuard(vec!["HTTPS_ONLY".into(), "APP_ENV".into()]);
+        env::remove_var("HTTPS_ONLY");
+        env::set_var("APP_ENV", "development");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert!(!cfg.https_only);
+
+        env::set_var("HTTPS_ONLY", "true");
+        let cfg = load_config().expect("load_config should succeed");
+        assert!(cfg.https_only);
     }
 
     #[test]

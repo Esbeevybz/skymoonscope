@@ -28,7 +28,6 @@ export interface CpuHotspotCell {
 export interface HeatmapCellProps {
   cell: CpuHotspotCell;
   rank?: number;
-  isHovered?: boolean;
   breakpoints?: ScaleBreakpoints;
   onHover?: (id: string) => void;
   onLeave?: () => void;
@@ -44,7 +43,6 @@ export interface HeatmapCellProps {
 function HeatmapCellComponent({
   cell,
   rank,
-  isHovered = false,
   breakpoints,
   onHover,
   onLeave,
@@ -88,9 +86,8 @@ function HeatmapCellComponent({
   // Pre-compose static and dynamic class names efficiently
   const baseButtonClass =
     'group relative flex flex-col justify-between rounded-lg border p-2.5 text-left transition-transform duration-200 cursor-crosshair';
-  const hoverEffectClass = isHovered
-    ? 'scale-[1.06] z-20 ring-2 ring-white/20 shadow-lg'
-    : 'hover:scale-[1.02]';
+  const hoverEffectClass =
+    'hover:scale-[1.06] hover:z-20 hover:ring-2 hover:ring-white/20 hover:shadow-lg';
 
   return (
     <button

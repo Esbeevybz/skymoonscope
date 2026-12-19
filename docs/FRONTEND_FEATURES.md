@@ -449,3 +449,90 @@ An interactive radial gauge component that visualizes CPU instruction utilizatio
 - Gradient definitions and labels
 
 The gauge automatically calculates utilization based on a 10M instruction limit (configurable via props), making it easy to visualize relative CPU pressure across contract executions.
+
+---
+
+## 12. RequestQueueManager (issue #742)
+
+`RequestQueueManager` is the single, shared client-side queue for outbound
+requests (simulation, analysis, RPC calls). It serializes work, enforces a
+rate limit, and persists pending jobs so they can be restored after a reload.
+**Do not reimplement queueing, throttling or retry logic in components** —
+import the singleton instead.
+
+| File | Role |
+| --- | --- |
+| `lib/requestQueue.ts` | `RequestQueueManager` class, `simulationQueueManager` singleton, `wrapWithRateLimit` helper |
+| `lib/requestQueue.test.cjs` | Unit tests for ordering, rate limiting, restore and clearing |
+
+### Configuration
+
+Options are passed to the `RequestQueueManager` constructor; every field is
+optional and falls back to the default shown below.
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `maxRequestsPerSecond` | `number` | `5` | Maximum number of requests started per rolling one-second window |
+| `storageKey` | `string` | `'sky-moon-scope:request-queue'` | LocalStorage key used to persist pending requests for `restorePending()` |
+| `maxRetries` | `number` | `3` | Attempts per request before it is rejected |
+| `retryDelayMs` | `number` | `1000` | Base delay between retries (exponential backoff) |
+
+### Public API
+
+| Member | Signature | Returns | Description |
+| --- | --- | --- | --- |
+| `enqueue` | `enqueue<T>(request: () => Promise<T>, options?: EnqueueOptions): Promise<T>` | `Promise<T>` | Adds a request to the queue. Resolves with the request's result, rejects with its error once retries are exhausted. |
+| `registerRestoreHandler` | `registerRestoreHandler(type: string, handler: RestoreHandler): void` | `void` | Registers the function used to replay a persisted request of the given `type` after a reload. |
+| `restorePending` | `restorePending(): Promise<void>` | `Promise<void>` | Re-enqueues every persisted request whose `type` has a registered handler. Unknown types are dropped. |
+| `getQueueLength` | `getQueueLength(): number` | `number` | Number of requests waiting to start (excludes the one currently running). |
+| `isProcessing` | `isProcessing(): boolean` | `boolean` | `true` while any request is running or queued. |
+| `clear` | `clear(): void` | `void` | Drops all queued requests and clears the persisted list. The in-flight request is allowed to finish. |
+
+### Singleton and helper
+
+- `simulationQueueManager` — a pre-configured `RequestQueueManager` instance
+  shared by the app. Use it for every simulation/analysis request so the rate
+  limit is global rather than per component.
+- `wrapWithRateLimit(fn, manager?)` — wraps an async function so each call is
+  routed through the queue (defaults to `simulationQueueManager`) and returns a
+  function with the same signature and return type.
+
+### Integration example
+
+```ts
+import {
+  simulationQueueManager,
+  wrapWithRateLimit,
+} from '../lib/requestQueue';
+
+// 1. Register how a persisted request is replayed after a page reload.
+simulationQueueManager.registerRestoreHandler('simulate', async (payload) => {
+  await runSimulation(payload);
+});
+
+// 2. Enqueue work — ordering and rate limiting are handled for you.
+async function simulate(contractId: string) {
+  try {
+    const result = await simulationQueueManager.enqueue(
+      () => fetch(`/api/simulate/${contractId}`).then((r) => r.json()),
+      { type: 'simulate', payload: { contractId } },
+    );
+    return result;
+  } catch (err) {
+    // Rejected after retries are exhausted.
+    console.error('Simulation failed', err);
+    throw err;
+  }
+}
+
+// 3. Or wrap an existing async function in one line.
+const throttledSimulate = wrapWithRateLimit(simulate);
+
+// 4. On app start, replay anything that was pending before the reload.
+void simulationQueueManager.restorePending();
+```
+
+`enqueue` preserves FIFO order, starts at most `maxRequestsPerSecond`
+requests per second, and retries failures with exponential backoff. Passing
+`type` and `payload` in `EnqueueOptions` is what makes a request eligible for
+persistence and later restoration.

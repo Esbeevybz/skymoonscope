@@ -10,7 +10,7 @@ use hmac::{Hmac, Mac};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
 use thiserror::Error;
@@ -99,6 +99,48 @@ pub struct ProfilingWebhookPayload {
     pub timestamp: String,
 }
 
+/// Environment variable controlling whether `source_account` values are redacted
+/// (hashed) in webhook payloads. Defaults to `true` when unset.
+pub const WEBHOOK_REDACT_SOURCE_ACCOUNT_ENV: &str = "WEBHOOK_REDACT_SOURCE_ACCOUNT";
+
+/// Returns whether source account redaction is enabled.
+///
+/// Reads `WEBHOOK_REDACT_SOURCE_ACCOUNT`; defaults to `true` when unset.
+pub fn redact_source_account_enabled() -> bool {
+    std::env::var(WEBHOOK_REDACT_SOURCE_ACCOUNT_ENV)
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true)
+}
+
+/// Compute a stable hash for a source account value.
+pub fn hash_source_account(account: &str) -> String {
+    let digest = Sha256::digest(account.as_bytes());
+    format!("sha256:{}", hex::encode(digest))
+}
+
+/// Recursively replace any `source_account` string values in a JSON value with a stable hash.
+pub fn redact_source_accounts(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if key == "source_account" {
+                    if let Value::String(account) = val {
+                        *account = hash_source_account(account);
+                    }
+                } else {
+                    redact_source_accounts(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_source_accounts(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Sign a webhook payload with HMAC-SHA256.
 pub fn sign_webhook_payload(secret: &str, payload: &[u8]) -> String {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
@@ -117,6 +159,10 @@ pub async fn deliver_profiling_webhook(
 
     let timeout = Duration::from_secs(webhook_config.timeout_secs);
     let mut payload = payload;
+
+    if redact_source_account_enabled() {
+        redact_source_accounts(&mut payload.result);
+    }
 
     for attempt in 1..=webhook_config.max_retries {
         payload.timestamp = Utc::now().to_rfc3339();
@@ -362,6 +408,30 @@ mod tests {
         let sig2 = sign_webhook_payload(secret, payload);
 
         assert_eq!(sig1, sig2);
+    }
+
+    #[test]
+    fn test_redact_source_accounts_hashes_values() {
+        let mut value = json!({
+            "source_account": "GABC123",
+            "nested": {"source_account": "GDEF456", "other": "keep"},
+            "list": [{"source_account": "GHIJ789"}]
+        });
+
+        redact_source_accounts(&mut value);
+
+        assert_eq!(value["source_account"], hash_source_account("GABC123"));
+        assert_eq!(value["nested"]["source_account"], hash_source_account("GDEF456"));
+        assert_eq!(value["nested"]["other"], "keep");
+        assert_eq!(value["list"][0]["source_account"], hash_source_account("GHIJ789"));
+        assert!(!value.to_string().contains("GABC123"));
+    }
+
+    #[test]
+    fn test_hash_source_account_is_stable() {
+        assert_eq!(hash_source_account("GABC123"), hash_source_account("GABC123"));
+        assert_ne!(hash_source_account("GABC123"), hash_source_account("GDEF456"));
+        assert!(hash_source_account("GABC123").starts_with("sha256:"));
     }
 
     #[test]
