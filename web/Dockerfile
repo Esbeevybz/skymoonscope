@@ -1,11 +1,11 @@
-FROM node:20-alpine AS builder
+FROM node:20.11.0-alpine AS builder
 WORKDIR /app
 COPY package*.json yarn.lock ./
 RUN yarn install --frozen-lockfile
 COPY . .
 RUN yarn build
 
-FROM node:20-alpine AS runner
+FROM node:20.11.0-alpine AS runner
 WORKDIR /app
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next ./.next

@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   postgres:
-    image: postgres:15-alpine
+    image: postgres:15.6-alpine
     container_name: sky-moon-scope-postgres
     environment:
       POSTGRES_DB: skymoonscope
@@ -20,7 +20,7 @@ services:
     restart: always
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.2.4-alpine
     container_name: sky-moon-scope-redis
     ports:
       - "6379:6379"
@@ -32,7 +32,7 @@ services:
     restart: always
 
   soroban-rpc:
-    image: stellar/soroban-rpc:latest
+    image: stellar/soroban-rpc:21.4.1
     container_name: sky-moon-scope-soroban-rpc
     ports:
       - "8000:8000"
