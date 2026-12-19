@@ -239,6 +239,14 @@ struct AppConfig {
     /// Default 300 (5 minutes).
     #[serde(default = "default_circuit_breaker_cooldown_secs")]
     circuit_breaker_cooldown_secs: u64,
+    /// Bearer token required to access `/metrics` (issue #763). When empty,
+    /// only IPs in `metrics_allowed_ips` may access the endpoint.
+    #[serde(default)]
+    metrics_auth_token: String,
+    /// Comma-separated list of IP addresses allowed to access `/metrics`
+    /// without a bearer token (issue #763).
+    #[serde(default)]
+    metrics_allowed_ips: String,
 }
 
 fn default_health_check_interval() -> u64 {
@@ -1483,6 +1491,105 @@ async fn analyze_wasm(
         .set(report.nutrition.efficiency_score as f64);
 
     Ok(Json(report))
+}
+
+/// Configuration for `/metrics` access control (issue #763).
+#[derive(Clone, Default)]
+struct MetricsAuthConfig {
+    token: Option<String>,
+    allowed_ips: Vec<String>,
+}
+
+impl MetricsAuthConfig {
+    fn from_env() -> Self {
+        let token = env::var("METRICS_AUTH_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        let allowed_ips = env::var("METRICS_ALLOWED_IPS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self {
+            token,
+            allowed_ips,
+        }
+    }
+}
+
+/// Middleware guarding `/metrics` (issue #763). Accepts either a matching
+/// `Authorization: Bearer <METRICS_AUTH_TOKEN>` header or a request from an
+/// allowlisted IP in `METRICS_ALLOWED_IPS`; returns 401 otherwise.
+async fn metrics_auth_middleware(
+    State(config): State<Arc<MetricsAuthConfig>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let bearer_ok = config.token.as_deref().is_some_and(|expected| {
+        req.headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|provided| provided == expected)
+    });
+
+    let ip_ok = if config.allowed_ips.is_empty() {
+        false
+    } else {
+        let forwarded = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(|s| s.trim().to_string());
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip().to_string());
+        forwarded
+            .or(peer)
+            .is_some_and(|ip| config.allowed_ips.iter().any(|allowed| allowed == &ip))
+    };
+
+    if bearer_ok || ip_ok {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response()
+    }
+}
+
+/// Middleware that assigns a UUID v4 `request_id` to every request (issue #762).
+/// Honors an incoming `x-request-id` header when present, injects the id into
+/// the active tracing span so all log lines within the request carry it, and
+/// echoes it back in the `x-request-id` response header.
+async fn request_id_middleware(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let span = tracing::info_span!("request", request_id = %request_id);
+    let _guard = span.enter();
+
+    let mut response = next.run(req).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-request-id"),
+            value,
+        );
+    }
+    response
 }
 
 async fn metrics_handler(
@@ -3584,6 +3691,165 @@ mod tests {
             .layer(Extension(webhook_validation::InboundWebhookSecret(webhook_secret)))
             .layer(Extension(webhook_validation::InboundWebhookNonceCache::default()))
             .with_state(app_state)
+    }
+
+    fn build_metrics_test_app(config: MetricsAuthConfig) -> Router {
+        use std::sync::Arc;
+        let app_state = Arc::new(AppState {
+            engine: SimulationEngine::new("https://test.example.com".to_string()),
+            provider_registry: Arc::new(ProviderRegistry::new(Default::default())),
+            cache: SimulationCache::new(),
+            insights_engine: InsightsEngine::new(),
+            gas_golfing_analyzer: GasGolfingAnalyzer::new(),
+            simulation_timeout: std::time::Duration::from_secs(30),
+            job_queue: JobQueue::new(10),
+            event_worker_pool: Arc::new(EventWorkerPool::new(4).unwrap()),
+            fee_analytics_engine: FeeAnalyticsEngine::new(),
+            fee_store: Arc::new(FeeStore::new()),
+            metrics: Arc::new(AppMetrics::new().unwrap()),
+            simulation_bus: Arc::new(SimulationBus::new(100)),
+            network_passphrase: "Test SDF Network ; September 2015".to_string(),
+        });
+        Router::new()
+            .route("/metrics", get(metrics_handler))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::new(config),
+                metrics_auth_middleware,
+            ))
+            .layer(middleware::from_fn(request_id_middleware))
+            .with_state(app_state)
+    }
+
+    #[tokio::test]
+    async fn test_metrics_requires_auth_returns_401() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_valid_bearer_returns_200() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_wrong_bearer_returns_401() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_allowlisted_ip_returns_200() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec!["10.0.0.5".to_string()],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("x-forwarded-for", "10.0.0.5")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_request_id_middleware_sets_response_header() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rid = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id response header should be present");
+        assert!(uuid::Uuid::parse_str(rid).is_ok(), "request_id should be a UUID");
+    }
+
+    #[tokio::test]
+    async fn test_request_id_middleware_honors_incoming_header() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .header("x-request-id", "incoming-request-id-123")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("incoming-request-id-123")
+        );
     }
 
     fn make_jwt(secret: &str) -> String {

@@ -7,10 +7,13 @@ RUN yarn build
 
 FROM node:20-alpine AS runner
 WORKDIR /app
+RUN addgroup -g 1001 -S skymoon && adduser -u 1001 -S skymoon -G skymoon
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/package.json ./package.json
+RUN chown -R skymoon:skymoon /app
 
 EXPOSE 3000
+USER skymoon
 CMD ["yarn", "start"]

@@ -45,16 +45,17 @@ RUN apk add --no-cache \
     tzdata \
     libgcc
 
-# Create unprivileged application user & group
-RUN addgroup -S soroscope && adduser -S -G soroscope soroscope
+# Create unprivileged application user & group (UID/GID 1001)
+RUN addgroup -S -g 1001 skymoon && adduser -S -u 1001 -G skymoon skymoon
 
 WORKDIR /app
+RUN chown -R skymoon:skymoon /app
 
 # Copy stripped binary from builder stage
-COPY --from=builder --chown=soroscope:soroscope /app/target/release/soroscope-core /usr/local/bin/soroscope-core
+COPY --from=builder --chown=skymoon:skymoon /app/target/release/soroscope-core /usr/local/bin/soroscope-core
 
 # Set non-root execution
-USER soroscope
+USER skymoon
 
 # Expose default HTTP/gRPC service port
 EXPOSE 8080
