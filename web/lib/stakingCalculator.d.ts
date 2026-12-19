@@ -3,14 +3,19 @@
  */
 
 export interface StakingYieldInput {
-  depositAmount?: number;
-  lockDurationMonths?: number;
+  /**
+   * Numeric inputs may be passed as numbers or numeric strings (e.g. from form fields).
+   * Any value that coerces to NaN (such as an empty string) is treated as invalid and
+   * defaulted to 0 by `calculateStakingYield`.
+   */
+  depositAmount?: number | string;
+  lockDurationMonths?: number | string;
   compoundFrequency?: string;
-  baseApyPercentage?: number;
+  baseApyPercentage?: number | string;
   enableTierMultiplier?: boolean;
-  stakeLockWarningThreshold?: number | null;
+  stakeLockWarningThreshold?: number | string | null;
   enableInflationAdjustment?: boolean;
-  annualInflationRate?: number;
+  annualInflationRate?: number | string;
 }
 
 export interface MonthlyBreakdownRow {
@@ -64,6 +69,10 @@ export interface StakingYieldResult {
   realEffectiveApyPercent: number;
   realCompoundedApyPercent?: number;
   isNegativeRealReturn: boolean;
+  /** True when all numeric inputs were valid (no NaN values were defaulted to 0). */
+  isValid?: boolean;
+  /** Human-readable messages describing each numeric input that was invalid and defaulted to 0. */
+  validationErrors?: string[];
 }
 
 export declare function calculateStakingYield(input?: StakingYieldInput): StakingYieldResult;
