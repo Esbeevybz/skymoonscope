@@ -149,6 +149,16 @@ fn default_disk_cache_path() -> String {
     String::new()
 }
 
+/// Compress L2 disk cache entries with zstd before writing (issue #747).
+fn default_disk_cache_compress() -> bool {
+    true
+}
+
+/// Fixed-size worker pool used to dispatch simulation requests (issue #748).
+fn default_simulation_worker_pool_size() -> usize {
+    4
+}
+
 fn default_max_ledger_age() -> u32 {
     100
 }
@@ -333,6 +343,12 @@ pub struct AppConfig {
     #[serde(default = "default_simulation_mode")]
     pub simulation_mode: String,
 
+    /// Number of workers in the fixed-size simulation dispatch pool.
+    /// Requests are queued to this pool instead of spawning a task per request.
+    /// Env: `SIMULATION_WORKER_POOL_SIZE` · Default: `4`
+    #[serde(default = "default_simulation_worker_pool_size")]
+    pub simulation_worker_pool_size: usize,
+
     // --- Job queue ---
 
     /// Per-job timeout in seconds.
@@ -391,6 +407,12 @@ pub struct AppConfig {
     /// Env: `DISK_CACHE_PATH` · Default: `""`
     #[serde(default = "default_disk_cache_path")]
     pub disk_cache_path: String,
+
+    /// Compress L2 disk cache entries with zstd before writing and decompress on read.
+    /// Set to `false` to store entries uncompressed.
+    /// Env: `DISK_CACHE_COMPRESS` · Default: `true`
+    #[serde(default = "default_disk_cache_compress")]
+    pub disk_cache_compress: bool,
 
     /// Maximum ledger age (in ledgers) before an L2 cache entry is treated as stale.
     /// Env: `MAX_LEDGER_AGE` · Default: `100`
@@ -616,6 +638,10 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
         .set_default("health_check_interval_secs", default_health_check_interval_secs())?
         .set_default("gossip_interval_secs", default_gossip_interval_secs())?
         .set_default("simulation_timeout_secs", default_simulation_timeout_secs())?
+        .set_default(
+            "simulation_worker_pool_size",
+            default_simulation_worker_pool_size(),
+        )?
         .set_default("max_total_retry_duration_secs", default_max_total_retry_duration_secs())?
         .set_default("job_timeout_secs", default_job_timeout_secs())?
         .set_default("max_concurrent_jobs", default_max_concurrent_jobs())?
@@ -635,6 +661,7 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
             default_emergency_verification_paused(),
         )?
         .set_default("disk_cache_path", default_disk_cache_path())?
+        .set_default("disk_cache_compress", default_disk_cache_compress())?
         .set_default("max_ledger_age", default_max_ledger_age())?
         .set_default("ledger_cache_ttl_secs", default_ledger_cache_ttl_secs())?
         .set_default("event_bus_capacity", default_event_bus_capacity())?
@@ -818,6 +845,32 @@ mod tests {
     }
 
     #[test]
+    fn disk_cache_compress_defaults_to_true_and_can_be_disabled() {
+        let _guard = EnvGuard(vec!["DISK_CACHE_COMPRESS".into()]);
+        env::remove_var("DISK_CACHE_COMPRESS");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert!(cfg.disk_cache_compress);
+
+        env::set_var("DISK_CACHE_COMPRESS", "false");
+        let cfg = load_config().expect("load_config should succeed");
+        assert!(!cfg.disk_cache_compress);
+    }
+
+    #[test]
+    fn simulation_worker_pool_size_defaults_and_can_be_overridden() {
+        let _guard = EnvGuard(vec!["SIMULATION_WORKER_POOL_SIZE".into()]);
+        env::remove_var("SIMULATION_WORKER_POOL_SIZE");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert_eq!(cfg.simulation_worker_pool_size, 4);
+
+        env::set_var("SIMULATION_WORKER_POOL_SIZE", "12");
+        let cfg = load_config().expect("load_config should succeed");
+        assert_eq!(cfg.simulation_worker_pool_size, 12);
+    }
+
+    #[test]
     fn alarm_dedup_window_defaults_to_sixty_seconds() {
         let _guard = EnvGuard(vec!["ALARM_DEDUP_WINDOW_SECS".into()]);
         env::remove_var("ALARM_DEDUP_WINDOW_SECS");
@@ -931,6 +984,7 @@ mod tests {
             simulation_timeout_secs: 30,
             max_total_retry_duration_secs: 300,
             simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
             job_timeout_secs: 300,
             max_concurrent_jobs: 10,
             event_worker_threads: 4,
@@ -939,6 +993,7 @@ mod tests {
             fee_analysis_enabled: true,
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
+            disk_cache_compress: true,
             max_ledger_age: 100,
             ledger_cache_ttl_secs: 300,
             max_concurrent_simulations_per_key: 8,
@@ -976,6 +1031,7 @@ mod tests {
             simulation_timeout_secs: 30,
             max_total_retry_duration_secs: 300,
             simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
             job_timeout_secs: 300,
             max_concurrent_jobs: 10,
             event_worker_threads: 4,
@@ -984,6 +1040,7 @@ mod tests {
             fee_analysis_enabled: true,
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
+            disk_cache_compress: true,
             max_ledger_age: 100,
             ledger_cache_ttl_secs: 300,
             max_concurrent_simulations_per_key: 8,
@@ -1035,6 +1092,7 @@ mod tests {
             simulation_timeout_secs: 30,
             max_total_retry_duration_secs: 300,
             simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
             job_timeout_secs: 300,
             max_concurrent_jobs: 10,
             event_worker_threads: 4,
@@ -1043,6 +1101,7 @@ mod tests {
             fee_analysis_enabled: true,
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
+            disk_cache_compress: true,
             max_ledger_age: 100,
             ledger_cache_ttl_secs: 300,
             max_concurrent_simulations_per_key: 8,

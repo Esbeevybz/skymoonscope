@@ -32,6 +32,55 @@ const DEFAULT_MAX_CACHE_SIZE_MB: u64 = 100;
 
 const LEDGER_CACHE_MAX_CAPACITY: u64 = 5_000;
 
+/// Environment variable controlling whether disk cache entries are compressed
+/// with zstd before being written to Sled. Set to `false` (or `0`) to disable.
+const DISK_CACHE_COMPRESS_ENV: &str = "DISK_CACHE_COMPRESS";
+
+/// Returns whether disk cache compression is enabled, reading
+/// `DISK_CACHE_COMPRESS` from the environment (defaults to `true`).
+pub fn disk_cache_compression_enabled() -> bool {
+    match std::env::var(DISK_CACHE_COMPRESS_ENV) {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v == "false" || v == "0" || v == "no" || v == "off")
+        }
+        Err(_) => true,
+    }
+}
+
+/// Compress a serialized cache payload with zstd when compression is enabled.
+fn encode_cache_payload(payload: &[u8]) -> Vec<u8> {
+    if !disk_cache_compression_enabled() {
+        return payload.to_vec();
+    }
+    match zstd::stream::encode_all(payload, 3) {
+        Ok(compressed) => compressed,
+        Err(e) => {
+            tracing::warn!(error = %e, "zstd compression failed; storing uncompressed entry");
+            payload.to_vec()
+        }
+    }
+}
+
+/// Decode a cache payload, transparently handling both zstd-compressed and
+/// legacy uncompressed JSON entries.
+fn decode_cache_payload(bytes: &[u8]) -> Option<Vec<u8>> {
+    // zstd frames start with the magic number 0xFD2FB528 (little-endian).
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    if bytes.len() >= 4 && bytes[..4] == ZSTD_MAGIC {
+        match zstd::stream::decode_all(bytes) {
+            Ok(decompressed) => Some(decompressed),
+            Err(e) => {
+                tracing::warn!(error = %e, "zstd decompression failed for cache entry");
+                None
+            }
+        }
+    } else {
+        Some(bytes.to_vec())
+    }
+}
+=======
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheEntry<T> {
     data: T,
@@ -140,7 +189,11 @@ impl SimulationCache {
         }
 
         if let Ok(Some(bytes)) = self.l2.get(key) {
-            if let Ok(entry) = serde_json::from_slice::<CacheEntry<SimulationResult>>(&bytes) {
+            let Some(decoded) = decode_cache_payload(&bytes) else {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            if let Ok(entry) = serde_json::from_slice::<CacheEntry<SimulationResult>>(&decoded) {
                 if timestamp_is_expired(entry.timestamp, current_timestamp_secs(), CACHE_TTL_SECS) {
                     let _ = self.l2.remove(key);
                     self.misses.fetch_add(1, Ordering::Relaxed);
@@ -174,7 +227,8 @@ impl SimulationCache {
         };
 
         if let Ok(bytes) = serde_json::to_vec(&entry) {
-            if self.l2.insert(&key, bytes).is_ok() {
+            let encoded = encode_cache_payload(&bytes);
+            if self.l2.insert(&key, encoded).is_ok() {
                 self.evict_expired();
                 self.evict_to_size();
             }
@@ -186,12 +240,16 @@ impl SimulationCache {
         let Some(bytes) = self.l2.get(key).ok().flatten() else {
             return;
         };
-        let Ok(mut entry) = serde_json::from_slice::<CacheEntry<SimulationResult>>(&bytes) else {
+        let Some(decoded) = decode_cache_payload(&bytes) else {
+            return;
+        };
+        let Ok(mut entry) = serde_json::from_slice::<CacheEntry<SimulationResult>>(&decoded) else {
             return;
         };
         entry.timestamp = current_timestamp_secs();
         if let Ok(updated) = serde_json::to_vec(&entry) {
-            let _ = self.l2.insert(key, updated);
+            let encoded = encode_cache_payload(&updated);
+            let _ = self.l2.insert(key, encoded);
         }
     }
 
@@ -206,7 +264,10 @@ impl SimulationCache {
             let Ok((key, value)) = item else {
                 continue;
             };
-            let Ok(entry) = serde_json::from_slice::<CacheEntry<SimulationResult>>(value.as_ref()) else {
+            let Some(decoded) = decode_cache_payload(value.as_ref()) else {
+                continue;
+            };
+            let Ok(entry) = serde_json::from_slice::<CacheEntry<SimulationResult>>(&decoded) else {
                 continue;
             };
             total_size = total_size.saturating_add(key.len() as u64 + value.len() as u64);
@@ -240,9 +301,11 @@ impl SimulationCache {
             let Ok((key, value)) = item else {
                 continue;
             };
-            let should_evict = match serde_json::from_slice::<CacheEntry<SimulationResult>>(value.as_ref()) {
-                Ok(entry) => timestamp_is_expired(entry.timestamp, now_secs, CACHE_TTL_SECS),
-                Err(_) => true,
+            let should_evict = match decode_cache_payload(value.as_ref())
+                .and_then(|decoded| serde_json::from_slice::<CacheEntry<SimulationResult>>(&decoded).ok())
+            {
+                Some(entry) => timestamp_is_expired(entry.timestamp, now_secs, CACHE_TTL_SECS),
+                None => true,
             };
             if should_evict && self.l2.remove(&key).is_ok() {
                 removed += 1;
@@ -327,7 +390,10 @@ impl ContractCache {
         }
 
         if let Ok(Some(bytes)) = self.ledger_tree.get(key_64) {
-            if let Ok(entry) = serde_json::from_slice::<CacheEntry<Vec<u8>>>(&bytes) {
+            let Some(decoded) = decode_cache_payload(&bytes) else {
+                return None;
+            };
+            if let Ok(entry) = serde_json::from_slice::<CacheEntry<Vec<u8>>>(&decoded) {
                 if entry.ledger_sequence >= current_ledger {
                     self.ledger_memory.insert(key_64.to_string(), entry.clone());
                     return Some(entry.data);
@@ -358,7 +424,8 @@ impl ContractCache {
             timestamp: current_timestamp_secs(),
         };
         if let Ok(bytes) = serde_json::to_vec(&entry) {
-            let _ = self.ledger_tree.insert(key_64.clone(), bytes);
+            let encoded = encode_cache_payload(&bytes);
+            let _ = self.ledger_tree.insert(key_64.clone(), encoded);
             if let Err(e) = self.ledger_tree.flush_async().await {
                 tracing::warn!(error = %e, "failed to flush ledger entry cache to disk");
             }
@@ -419,7 +486,7 @@ mod tests {
         };
         tree.insert(
             "expired",
-            serde_json::to_vec(&expired).expect("serialize expired entry"),
+            encode_cache_payload(&serde_json::to_vec(&expired).expect("serialize expired entry")),
         )
         .unwrap();
 
