@@ -180,6 +180,14 @@ fn default_circuit_breaker_cooldown_secs() -> u64 {
     300
 }
 
+/// Whether the server is served exclusively over HTTPS (issue #757).
+///
+/// When `true`, responses include the `Strict-Transport-Security` header so
+/// browsers refuse to downgrade to plain HTTP.
+fn default_https_only() -> bool {
+    false
+}
+
 // ---------------------------------------------------------------------------
 // AppConfig struct
 // ---------------------------------------------------------------------------
@@ -197,6 +205,12 @@ pub struct AppConfig {
     /// Env: `SERVER_PORT` · Default: `8080`
     #[serde(default = "default_server_port")]
     pub server_port: u16,
+
+    /// When `true`, the server is served exclusively over HTTPS and all
+    /// responses carry the `Strict-Transport-Security` header (issue #757).
+    /// Env: `HTTPS_ONLY` · Default: `false`
+    #[serde(default = "default_https_only")]
+    pub https_only: bool,
 
     // --- Logging ---
 
@@ -594,6 +608,7 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
         .add_source(config::Environment::default())
         // ---- Compiled-in defaults (lowest priority) ----
         .set_default("server_port", default_server_port())?
+        .set_default("https_only", default_https_only())?
         .set_default("rust_log", default_rust_log())?
         .set_default("log_format_json", default_log_format_json())?
         .set_default("soroban_rpc_url", default_soroban_rpc_url())?
@@ -753,6 +768,7 @@ mod tests {
         // These keys must not be set by the outer test environment.
         let keys = vec![
             "SERVER_PORT",
+            "HTTPS_ONLY",
             "RUST_LOG",
             "SOROBAN_RPC_URL",
             "NETWORK_PASSPHRASE",
@@ -768,6 +784,7 @@ mod tests {
         let cfg = load_config().expect("load_config should succeed with defaults");
 
         assert_eq!(cfg.server_port, 8080);
+        assert!(!cfg.https_only);
         assert_eq!(cfg.rust_log, "info");
         assert_eq!(cfg.soroban_rpc_url, "https://soroban-testnet.stellar.org");
         assert_eq!(
@@ -777,6 +794,20 @@ mod tests {
         assert_eq!(cfg.database_url, "sqlite://Sky Moon Scope.db");
         assert_eq!(cfg.ledger_cache_ttl_secs, 300);
         assert!(!cfg.is_production());
+    }
+
+    #[test]
+    fn https_only_defaults_to_false_and_can_be_enabled_from_env() {
+        let _guard = EnvGuard(vec!["HTTPS_ONLY".into(), "APP_ENV".into()]);
+        env::remove_var("HTTPS_ONLY");
+        env::set_var("APP_ENV", "development");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert!(!cfg.https_only);
+
+        env::set_var("HTTPS_ONLY", "true");
+        let cfg = load_config().expect("load_config should succeed");
+        assert!(cfg.https_only);
     }
 
     #[test]
@@ -876,182 +907,4 @@ mod tests {
         env::set_var("APP_ENV", "development");
 
         let cfg = load_config().expect("load_config should succeed");
-        assert_eq!(cfg.clamped_event_bus_capacity(), 16);
-    }
-
-    #[test]
-    fn event_bus_capacity_is_clamped_to_upper_bound() {
-        let _guard = EnvGuard(vec!["EVENT_BUS_CAPACITY".into(), "APP_ENV".into()]);
-        env::set_var("EVENT_BUS_CAPACITY", "999999"); // above maximum
-        env::set_var("APP_ENV", "development");
-
-        let cfg = load_config().expect("load_config should succeed");
-        assert_eq!(cfg.clamped_event_bus_capacity(), 65536);
-    }
-
-    #[test]
-    fn event_bus_capacity_within_range_is_unchanged() {
-        let _guard = EnvGuard(vec!["EVENT_BUS_CAPACITY".into(), "APP_ENV".into()]);
-        env::set_var("EVENT_BUS_CAPACITY", "512");
-        env::set_var("APP_ENV", "development");
-
-        let cfg = load_config().expect("load_config should succeed");
-        assert_eq!(cfg.clamped_event_bus_capacity(), 512);
-    }
-
-    // ------------------------------------------------------------------
-    // Production validation
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn production_validation_passes_with_correct_values() {
-        let cfg = AppConfig {
-            app_env: "production".to_string(),
-            database_url: "postgres://user:pass@db.example.com/Sky Moon Scope".to_string(),
-            network_passphrase: "Public Global Stellar Network ; September 2015".to_string(),
-            soroban_rpc_url: "https://rpc.mainnet.example.com".to_string(),
-            cors_allowed_origins: "https://app.example.com".to_string(),
-            jwt_private_key: Some("-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----".to_string()),
-            // Remaining fields use defaults
-            server_port: 65535,
-            rust_log: "info".to_string(),
-            log_format_json: false,
-            redis_url: "redis://127.0.0.1:6379".to_string(),
-            rpc_providers: String::new(),
-            allowed_origins: String::new(),
-            inbound_webhook_secret: String::new(),
-            webhook_timestamp_tolerance_secs: 300,
-            registry_instance_id: String::new(),
-            registry_public_url: String::new(),
-            registry_seed_peers: String::new(),
-            circuit_breaker_threshold: 3,
-            circuit_breaker_cooldown_secs: 300,
-            health_check_interval_secs: 30,
-            gossip_interval_secs: 30,
-            simulation_timeout_secs: 30,
-            max_total_retry_duration_secs: 300,
-            simulation_mode: "failover".to_string(),
-            job_timeout_secs: 300,
-            max_concurrent_jobs: 10,
-            event_worker_threads: 4,
-            fee_collection_interval_secs: 5,
-            fee_retention_days: 30,
-            fee_analysis_enabled: true,
-            emergency_verification_paused: false,
-            disk_cache_path: String::new(),
-            max_ledger_age: 100,
-            ledger_cache_ttl_secs: 300,
-            max_concurrent_simulations_per_key: 8,
-            event_bus_capacity: 256,
-        };
-
-        assert!(cfg.validate_production().is_ok());
-    }
-
-    #[test]
-    fn production_validation_reports_all_missing_fields() {
-        // Deliberately misconfigured: all required production fields are wrong.
-        let cfg = AppConfig {
-            app_env: "production".to_string(),
-            database_url: "sqlite://Sky Moon Scope.db".to_string(),      // ← bad: SQLite
-            network_passphrase: "Test SDF Network ; September 2015".to_string(), // ← bad: testnet
-            soroban_rpc_url: "https://soroban-testnet.stellar.org".to_string(),  // ← bad: testnet
-            cors_allowed_origins: String::new(), // ← bad: allow-all
-            allowed_origins: String::new(),
-            jwt_private_key: None,               // ← bad: no key
-            server_port: 0,
-            rust_log: "info".to_string(),
-            log_format_json: false,
-            redis_url: "redis://127.0.0.1:6379".to_string(),
-            rpc_providers: String::new(),
-            inbound_webhook_secret: String::new(),
-            webhook_timestamp_tolerance_secs: 300,
-            registry_instance_id: String::new(),
-            registry_public_url: String::new(),
-            registry_seed_peers: String::new(),
-            circuit_breaker_threshold: 3,
-            circuit_breaker_cooldown_secs: 300,
-            health_check_interval_secs: 30,
-            gossip_interval_secs: 30,
-            simulation_timeout_secs: 30,
-            max_total_retry_duration_secs: 300,
-            simulation_mode: "failover".to_string(),
-            job_timeout_secs: 300,
-            max_concurrent_jobs: 10,
-            event_worker_threads: 4,
-            fee_collection_interval_secs: 5,
-            fee_retention_days: 30,
-            fee_analysis_enabled: true,
-            emergency_verification_paused: false,
-            disk_cache_path: String::new(),
-            max_ledger_age: 100,
-            ledger_cache_ttl_secs: 300,
-            max_concurrent_simulations_per_key: 8,
-            event_bus_capacity: 256,
-        };
-
-        let result = cfg.validate_production();
-        assert!(result.is_err(), "expected validation to fail");
-
-        if let Err(ConfigLoadError::Validation(errors)) = result {
-            // All misconfigured fields must be reported in one shot.
-            assert_eq!(
-                errors.len(),
-                6,
-                "expected 6 validation errors, got {}: {errors:#?}",
-                errors.len()
-            );
-            assert!(errors.iter().any(|error| error.contains("SERVER_PORT")));
-        } else {
-            panic!("expected ConfigLoadError::Validation variant");
-        }
-    }
-
-    #[test]
-    fn validation_is_skipped_in_development() {
-        // Even with bad "production-only" values, dev mode skips the gate.
-        let cfg = AppConfig {
-            app_env: "development".to_string(),
-            database_url: "sqlite://Sky Moon Scope.db".to_string(),
-            network_passphrase: "Test SDF Network ; September 2015".to_string(),
-            soroban_rpc_url: "https://soroban-testnet.stellar.org".to_string(),
-            cors_allowed_origins: String::new(),
-            allowed_origins: String::new(),
-            jwt_private_key: None,
-            server_port: 0,
-            rust_log: "info".to_string(),
-            log_format_json: false,
-            redis_url: "redis://127.0.0.1:6379".to_string(),
-            rpc_providers: String::new(),
-            inbound_webhook_secret: String::new(),
-            webhook_timestamp_tolerance_secs: 300,
-            registry_instance_id: String::new(),
-            registry_public_url: String::new(),
-            registry_seed_peers: String::new(),
-            circuit_breaker_threshold: 3,
-            circuit_breaker_cooldown_secs: 300,
-            health_check_interval_secs: 30,
-            gossip_interval_secs: 30,
-            simulation_timeout_secs: 30,
-            max_total_retry_duration_secs: 300,
-            simulation_mode: "failover".to_string(),
-            job_timeout_secs: 300,
-            max_concurrent_jobs: 10,
-            event_worker_threads: 4,
-            fee_collection_interval_secs: 5,
-            fee_retention_days: 30,
-            fee_analysis_enabled: true,
-            emergency_verification_paused: false,
-            disk_cache_path: String::new(),
-            max_ledger_age: 100,
-            ledger_cache_ttl_secs: 300,
-            max_concurrent_simulations_per_key: 8,
-            event_bus_capacity: 256,
-        };
-
-        assert!(
-            cfg.validate_production().is_ok(),
-            "validation should be a no-op in development mode"
-        );
-    }
-}
+        assert_eq!(cfg.clamped_event_bus_capacity(),

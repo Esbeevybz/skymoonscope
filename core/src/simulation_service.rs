@@ -285,6 +285,46 @@ impl SimulationService {
         self.record_and_analyze(metric).await
     }
 
+    /// Resolve the `source_account` for a simulation request.
+    ///
+    /// The authenticated account (derived from the JWT claims) is always
+    /// authoritative. If the caller supplied a `source_account` that does not
+    /// match the authenticated account, the request is rejected with
+    /// [`AppError::Forbidden`] (HTTP `403`) so a user cannot impersonate
+    /// another account in profiling results or leak their fee history.
+    pub fn resolve_source_account(
+        authenticated_account: &str,
+        requested_source_account: Option<&str>,
+    ) -> Result<String, AppError> {
+        if let Some(requested) = requested_source_account {
+            if requested != authenticated_account {
+                return Err(AppError::Forbidden(
+                    "source_account does not match the authenticated account".into(),
+                ));
+            }
+        }
+        Ok(authenticated_account.to_string())
+    }
+
+    /// Record and analyze a metric on behalf of an authenticated account.
+    ///
+    /// The `source_account` is derived from the authenticated account (JWT
+    /// claims), never from the request body. A caller-supplied
+    /// `requested_source_account` that mismatches the authenticated account is
+    /// rejected with [`AppError::Forbidden`] (HTTP `403`).
+    pub async fn record_and_analyze_for_account(
+        &self,
+        api_key: &str,
+        authenticated_account: &str,
+        requested_source_account: Option<&str>,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let _source_account =
+            Self::resolve_source_account(authenticated_account, requested_source_account)?;
+        let _permit = self.limiter.try_acquire(api_key)?;
+        self.record_and_analyze(metric).await
+    }
+
     async fn ensure_schema(&self) -> Result<(), AppError> {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS simulation_metrics (
@@ -851,6 +891,75 @@ mod tests {
             .record_and_analyze_for_key("key-a", metric("token", "mint", "hash-a", 1, 1, 1))
             .await
             .expect("key should be admitted after the slot is released");
+        assert_eq!(service.in_flight_simulations("key-a"), 0);
+    }
+
+    #[test]
+    fn resolve_source_account_derives_from_authenticated_account() {
+        let resolved = SimulationService::resolve_source_account("alice", None)
+            .expect("missing source_account should default to authenticated account");
+        assert_eq!(resolved, "alice");
+
+        let resolved = SimulationService::resolve_source_account("alice", Some("alice"))
+            .expect("matching source_account should be accepted");
+        assert_eq!(resolved, "alice");
+    }
+
+    #[test]
+    fn resolve_source_account_rejects_mismatch_with_forbidden() {
+        let err = SimulationService::resolve_source_account("alice", Some("bob"))
+            .expect_err("mismatched source_account must be rejected");
+        assert!(matches!(err, AppError::Forbidden(_)));
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn record_and_analyze_for_account_rejects_mismatched_source_account() {
+        let db_path = TempDbPath::new("mismatched_source_account_forbidden");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service");
+
+        let err = service
+            .record_and_analyze_for_account(
+                "key-a",
+                "alice",
+                Some("bob"),
+                metric("token", "mint", "hash-a", 1, 1, 1),
+            )
+            .await
+            .expect_err("mismatched source_account must be rejected");
+        assert!(matches!(err, AppError::Forbidden(_)));
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+
+        // The rejected request must not have touched the database.
+        use sqlx::Row as _;
+        let row = sqlx::query("SELECT COUNT(*) FROM simulation_metrics")
+            .fetch_one(&service.pool)
+            .await
+            .expect("count metrics");
+        let persisted: i64 = row.get(0);
+        assert_eq!(persisted, 0);
+        assert_eq!(service.in_flight_simulations("key-a"), 0);
+    }
+
+    #[tokio::test]
+    async fn record_and_analyze_for_account_accepts_authenticated_account() {
+        let db_path = TempDbPath::new("authenticated_source_account_accepted");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service");
+
+        let result = service
+            .record_and_analyze_for_account(
+                "key-a",
+                "alice",
+                Some("alice"),
+                metric("token", "mint", "hash-a", 1, 1, 1),
+            )
+            .await
+            .expect("matching source_account should be accepted");
+        assert!(!result.has_historical_baseline);
         assert_eq!(service.in_flight_simulations("key-a"), 0);
     }
 
