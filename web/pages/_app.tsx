@@ -1,4 +1,6 @@
 import type { AppProps } from "next/app";
+import { useState } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "../styles/globals.css";
 import { ThemeProvider } from "../components/themeToggle";
 import { NetworkProvider } from "../context/NetworkContext";
@@ -8,18 +10,32 @@ import { GlobalSearchModal } from "../components/GlobalSearchModal";
 import { OfflineBanner } from "../components/OfflineBanner";
 
 export default function App({ Component, pageProps }: AppProps) {
+  const [queryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: {
+            staleTime: 60_000,
+            refetchOnWindowFocus: false,
+          },
+        },
+      })
+  );
+
   return (
     <ErrorBoundary>
-      <ThemeProvider defaultTheme="dark">
-        <NetworkProvider>
-          <WalletProvider>
-            <OfflineBanner />
-            <Component {...pageProps} />
-            {/* Mounted app-wide so the search shortcut (Ctrl+K / Cmd+K) works on every page. */}
-            <GlobalSearchModal />
-          </WalletProvider>
-        </NetworkProvider>
-      </ThemeProvider>
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider defaultTheme="dark">
+          <NetworkProvider>
+            <WalletProvider>
+              <OfflineBanner />
+              <Component {...pageProps} />
+              {/* Mounted app-wide so the search shortcut (Ctrl+K / Cmd+K) works on every page. */}
+              <GlobalSearchModal />
+            </WalletProvider>
+          </NetworkProvider>
+        </ThemeProvider>
+      </QueryClientProvider>
     </ErrorBoundary>
   );
 }

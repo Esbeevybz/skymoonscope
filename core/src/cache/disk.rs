@@ -16,6 +16,21 @@ use serde::{Deserialize, Serialize};
 use sled::Db;
 use std::path::{Path, PathBuf};
 
+/// First byte of a stored value indicating the payload encoding.
+const FORMAT_RAW_JSON: u8 = 0;
+const FORMAT_ZSTD: u8 = 1;
+
+/// Environment variable that toggles zstd compression of cached entries.
+/// Defaults to enabled; set to `false` (or `0`) to store raw JSON.
+const COMPRESS_ENV_VAR: &str = "DISK_CACHE_COMPRESS";
+
+fn compression_enabled_from_env() -> bool {
+    match std::env::var(COMPRESS_ENV_VAR) {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"),
+        Err(_) => true,
+    }
+}
+
 /// Tunable parameters for [`DiskCache`].
 ///
 /// Exposed as a struct (rather than just loose args) so the builder call
@@ -29,6 +44,8 @@ pub struct DiskCacheConfig {
     /// Maximum number of ledgers an entry may trail the current ledger
     /// before it is treated as stale.
     pub max_ledger_age: u32,
+    /// Whether to compress stored payloads with zstd. Defaults to `true`.
+    pub compress: bool,
 }
 
 impl DiskCacheConfig {
@@ -36,7 +53,14 @@ impl DiskCacheConfig {
         Self {
             path: path.into(),
             max_ledger_age,
+            compress: compression_enabled_from_env(),
         }
+    }
+
+    /// Explicitly set whether entries are compressed with zstd.
+    pub fn with_compression(mut self, compress: bool) -> Self {
+        self.compress = compress;
+        self
     }
 }
 
@@ -58,6 +82,7 @@ struct DiskCacheEntry {
 pub struct DiskCache {
     db: Db,
     max_ledger_age: u32,
+    compress: bool,
 }
 
 impl DiskCache {
@@ -67,6 +92,7 @@ impl DiskCache {
         Ok(Self {
             db,
             max_ledger_age: config.max_ledger_age,
+            compress: config.compress,
         })
     }
 
@@ -92,7 +118,7 @@ impl DiskCache {
             }
         };
 
-        let entry: DiskCacheEntry = match serde_json::from_slice(raw.as_ref()) {
+        let entry: DiskCacheEntry = match decode_entry(raw.as_ref()) {
             Ok(entry) => entry,
             Err(e) => {
                 // Corrupt / schema-mismatched entry — drop it so the next
@@ -119,7 +145,19 @@ impl DiskCache {
             written_at_ledger: current_ledger,
             payload,
         };
-        let raw = serde_json::to_vec(&entry)?;
+        let json = serde_json::to_vec(&entry)?;
+        let raw = if self.compress {
+            let compressed = zstd::bulk::compress(&json, 3)?;
+            let mut buf = Vec::with_capacity(compressed.len() + 1);
+            buf.push(FORMAT_ZSTD);
+            buf.extend_from_slice(&compressed);
+            buf
+        } else {
+            let mut buf = Vec::with_capacity(json.len() + 1);
+            buf.push(FORMAT_RAW_JSON);
+            buf.extend_from_slice(&json);
+            buf
+        };
         self.db.insert(key, raw)?;
         Ok(())
     }
@@ -146,7 +184,7 @@ impl DiskCache {
                     break;
                 }
             };
-            match serde_json::from_slice::<DiskCacheEntry>(value.as_ref()) {
+            match decode_entry(value.as_ref()) {
                 Ok(entry) => {
                     if self.is_stale(current_ledger, entry.written_at_ledger)
                         && self.db.remove(&key).is_ok()
@@ -194,6 +232,20 @@ impl DiskCache {
     /// out-of-order / future-dated writes — those are treated as fresh.
     fn is_stale(&self, current_ledger: u32, written_at_ledger: u32) -> bool {
         current_ledger.saturating_sub(written_at_ledger) > self.max_ledger_age
+    }
+}
+
+/// Decode a stored value into a [`DiskCacheEntry`], transparently handling
+/// both zstd-compressed entries and legacy raw-JSON entries.
+fn decode_entry(raw: &[u8]) -> Result<DiskCacheEntry, CacheError> {
+    match raw.first() {
+        Some(&FORMAT_ZSTD) => {
+            let decompressed = zstd::bulk::decompress(&raw[1..], 16 * 1024 * 1024)?;
+            Ok(serde_json::from_slice(&decompressed)?)
+        }
+        Some(&FORMAT_RAW_JSON) => Ok(serde_json::from_slice(&raw[1..])?),
+        // Legacy entries written before the format header existed.
+        _ => Ok(serde_json::from_slice(raw)?),
     }
 }
 
@@ -287,5 +339,43 @@ mod tests {
         let cache = open_cache(dir.path(), 10);
         cache.set(b"k", b"v".to_vec(), 200).unwrap();
         assert_eq!(cache.get(b"k", 100), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn compressed_roundtrip() {
+        let dir = tempdir().unwrap();
+        let cache = DiskCache::open(
+            DiskCacheConfig::new(dir.path().to_path_buf(), 100).with_compression(true),
+        )
+        .unwrap();
+        let payload = vec![b'x'; 4096];
+        cache.set(b"key", payload.clone(), 1000).unwrap();
+        assert_eq!(cache.get(b"key", 1000), Some(payload));
+    }
+
+    #[test]
+    fn compression_disabled_roundtrip() {
+        let dir = tempdir().unwrap();
+        let cache = DiskCache::open(
+            DiskCacheConfig::new(dir.path().to_path_buf(), 100).with_compression(false),
+        )
+        .unwrap();
+        cache.set(b"key", b"value".to_vec(), 1000).unwrap();
+        assert_eq!(cache.get(b"key", 1000), Some(b"value".to_vec()));
+    }
+
+    #[test]
+    fn reads_legacy_uncompressed_entry() {
+        let dir = tempdir().unwrap();
+        let cache = open_cache(dir.path(), 100);
+        // Simulate an entry written before compression existed: raw JSON
+        // with no format header.
+        let legacy = DiskCacheEntry {
+            written_at_ledger: 1000,
+            payload: b"legacy".to_vec(),
+        };
+        let raw = serde_json::to_vec(&legacy).unwrap();
+        cache.db.insert(b"legacy", raw).unwrap();
+        assert_eq!(cache.get(b"legacy", 1000), Some(b"legacy".to_vec()));
     }
 }
