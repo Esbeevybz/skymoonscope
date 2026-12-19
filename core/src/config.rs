@@ -190,12 +190,16 @@ fn default_circuit_breaker_cooldown_secs() -> u64 {
     300
 }
 
-/// Whether the server is served exclusively over HTTPS (issue #757).
-///
-/// When `true`, responses include the `Strict-Transport-Security` header so
-/// browsers refuse to downgrade to plain HTTP.
-fn default_https_only() -> bool {
-    false
+/// Number of failed authentication attempts from a single IP before that IP is
+/// temporarily blocked (issue #752).
+fn default_auth_max_failed_attempts() -> u32 {
+    5
+}
+
+/// How long (seconds) an IP stays blocked after exceeding the failed-attempt
+/// threshold (issue #752). Default: 900 (15 minutes).
+fn default_auth_block_duration_secs() -> u64 {
+    900
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +277,18 @@ pub struct AppConfig {
     /// When absent a throwaway dev key is generated on startup.
     /// Env: `JWT_PRIVATE_KEY` · Default: `None`
     pub jwt_private_key: Option<String>,
+
+    /// Number of failed login attempts from the same IP before further
+    /// attempts are blocked (issue #752).
+    /// Env: `AUTH_MAX_FAILED_ATTEMPTS` · Default: `5`
+    #[serde(default = "default_auth_max_failed_attempts")]
+    pub auth_max_failed_attempts: u32,
+
+    /// Duration (seconds) an IP remains blocked after exceeding
+    /// `auth_max_failed_attempts` (issue #752).
+    /// Env: `AUTH_BLOCK_DURATION_SECS` · Default: `900` (15 minutes)
+    #[serde(default = "default_auth_block_duration_secs")]
+    pub auth_block_duration_secs: u64,
 
     // --- CORS ---
 
@@ -650,6 +666,14 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
             "circuit_breaker_cooldown_secs",
             default_circuit_breaker_cooldown_secs(),
         )?
+        .set_default(
+            "auth_max_failed_attempts",
+            default_auth_max_failed_attempts(),
+        )?
+        .set_default(
+            "auth_block_duration_secs",
+            default_auth_block_duration_secs(),
+        )?
         .set_default("health_check_interval_secs", default_health_check_interval_secs())?
         .set_default("gossip_interval_secs", default_gossip_interval_secs())?
         .set_default("simulation_timeout_secs", default_simulation_timeout_secs())?
@@ -1010,6 +1034,8 @@ mod tests {
             registry_seed_peers: String::new(),
             circuit_breaker_threshold: 3,
             circuit_breaker_cooldown_secs: 300,
+            auth_max_failed_attempts: 5,
+            auth_block_duration_secs: 900,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
@@ -1057,6 +1083,8 @@ mod tests {
             registry_seed_peers: String::new(),
             circuit_breaker_threshold: 3,
             circuit_breaker_cooldown_secs: 300,
+            auth_max_failed_attempts: 5,
+            auth_block_duration_secs: 900,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
@@ -1118,6 +1146,8 @@ mod tests {
             registry_seed_peers: String::new(),
             circuit_breaker_threshold: 3,
             circuit_breaker_cooldown_secs: 300,
+            auth_max_failed_attempts: 5,
+            auth_block_duration_secs: 900,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
