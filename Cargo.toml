@@ -3,6 +3,10 @@ resolver = "2"
 members = [
     "contracts/*",
 ]
+exclude = [
+    "contracts/cross_chain_verifier",
+    "contracts/statement_verifier",
+]
 
 [workspace.package]
 rust-version = "1.75"
