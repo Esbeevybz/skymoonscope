@@ -10,6 +10,7 @@
 use async_graphql::{
     Context, EmptyMutation, EmptySubscription, Enum, Object, Schema, SimpleObject,
 };
+use base64::Engine as _;
 
 use crate::jobs::{Job, JobListFilter, JobPayload, JobQueue, JobResult};
 use crate::jobs::{JobStatus as CoreJobStatus, JobType as CoreJobType};
@@ -18,11 +19,75 @@ use crate::simulation::{SimulationEngine, SorobanResources};
 /// The Sky Moon Scope-core GraphQL schema: query-only (no mutations/subscriptions).
 pub type SkyMoonScopeSchema = Schema<QueryRoot, EmptyMutation, EmptySubscription>;
 
+pub const DEFAULT_GRAPHQL_MAX_DEPTH: usize = 10;
+
+/// Default number of items returned by a list resolver when `limit` is omitted.
+pub const DEFAULT_PAGE_SIZE: i32 = 20;
+
+/// Hard upper bound on the number of items any list resolver will return.
+pub const MAX_PAGE_SIZE: i32 = 100;
+
+/// Clamp a requested page size into `1..=MAX_PAGE_SIZE`, falling back to
+/// [`DEFAULT_PAGE_SIZE`] for non-positive values.
+pub fn clamp_page_size(limit: i32) -> i64 {
+    if limit <= 0 {
+        DEFAULT_PAGE_SIZE as i64
+    } else {
+        limit.min(MAX_PAGE_SIZE) as i64
+    }
+}
+
+/// Encode an opaque pagination cursor from a job id and its creation timestamp.
+fn encode_cursor(job: &Job) -> String {
+    let raw = format!("{}|{}", job.id, job.created_at.to_rfc3339());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
+/// Decode an opaque pagination cursor into `(job_id, created_at)`.
+fn decode_cursor(cursor: &str) -> async_graphql::Result<(String, chrono::DateTime<chrono::Utc>)> {
+    let invalid = || async_graphql::Error::new("invalid pagination cursor");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| invalid())?;
+    let raw = String::from_utf8(bytes).map_err(|_| invalid())?;
+    let (id, created_at) = raw.split_once('|').ok_or_else(invalid)?;
+    if id.is_empty() {
+        return Err(invalid());
+    }
+    let created_at = chrono::DateTime::parse_from_rfc3339(created_at)
+        .map_err(|_| invalid())?
+        .with_timezone(&chrono::Utc);
+    Ok((id.to_string(), created_at))
+}
+
+/// Read the maximum accepted GraphQL query depth from the environment.
+pub fn max_depth_from_env() -> usize {
+    match std::env::var("GRAPHQL_MAX_DEPTH") {
+        Ok(value) => match value.parse::<usize>() {
+            Ok(depth) if depth > 0 => depth,
+            _ => {
+                tracing::warn!(
+                    value = %value,
+                    default = DEFAULT_GRAPHQL_MAX_DEPTH,
+                    "Invalid GRAPHQL_MAX_DEPTH; using the default"
+                );
+                DEFAULT_GRAPHQL_MAX_DEPTH
+            }
+        },
+        Err(_) => DEFAULT_GRAPHQL_MAX_DEPTH,
+    }
+}
+
 /// Build the schema, wiring in the data sources resolvers read from.
-pub fn build_schema(job_queue: JobQueue, engine: SimulationEngine) -> SkyMoonScopeSchema {
+pub fn build_schema(
+    job_queue: JobQueue,
+    engine: SimulationEngine,
+    max_depth: usize,
+) -> SkyMoonScopeSchema {
     Schema::build(QueryRoot, EmptyMutation, EmptySubscription)
         .data(job_queue)
         .data(engine)
+        .limit_depth(max_depth)
         .finish()
 }
 
@@ -139,6 +204,28 @@ impl From<&Job> for ContractExecution {
     }
 }
 
+/// Cursor pagination metadata for a list resolver.
+#[derive(SimpleObject, Clone)]
+pub struct PageInfo {
+    pub has_next_page: bool,
+    pub end_cursor: Option<String>,
+}
+
+/// A single edge in a cursor-paginated connection.
+#[derive(SimpleObject, Clone)]
+pub struct ContractExecutionEdge {
+    pub cursor: String,
+    pub node: ContractExecution,
+}
+
+/// Cursor-paginated connection of contract execution history entries.
+#[derive(SimpleObject, Clone)]
+pub struct ContractExecutionConnection {
+    pub edges: Vec<ContractExecutionEdge>,
+    pub nodes: Vec<ContractExecution>,
+    pub page_info: PageInfo,
+}
+
 /// SEP-41 token metadata assembled from three simulated invocations.
 #[derive(SimpleObject, Clone)]
 pub struct TokenMetadata {
@@ -202,16 +289,18 @@ pub struct QueryRoot;
 #[Object]
 impl QueryRoot {
     /// Contract execution history, most-recent-first, with optional
-    /// filtering and offset/limit pagination.
+    /// filtering and cursor-based pagination. `limit` is clamped to
+    /// [`MAX_PAGE_SIZE`]; pass `pageInfo.endCursor` as `cursor` to fetch the
+    /// next page.
     async fn contract_executions(
         &self,
         ctx: &Context<'_>,
         contract_id: Option<String>,
         status: Option<JobStatusFilter>,
         job_type: Option<JobTypeFilter>,
+        cursor: Option<String>,
         #[graphql(default = 20)] limit: i32,
-        #[graphql(default = 0)] offset: i32,
-    ) -> async_graphql::Result<Vec<ContractExecution>> {
+    ) -> async_graphql::Result<ContractExecutionConnection> {
         let job_queue = ctx.data::<JobQueue>()?;
         let filter = JobListFilter {
             status: status.map(Into::into),
@@ -219,12 +308,53 @@ impl QueryRoot {
             contract_id,
         };
 
-        let jobs = job_queue
-            .list(&filter, limit as i64, offset as i64)
+        let page_size = clamp_page_size(limit);
+
+        // Cursors are opaque; decode up front so malformed input is rejected
+        // rather than silently ignored.
+        let cursor_key = match cursor.as_deref() {
+            Some(raw) => Some(decode_cursor(raw)?),
+            None => None,
+        };
+
+        // Fetch one extra row to determine whether another page exists.
+        let fetch = page_size + 1;
+        let mut jobs = job_queue
+            .list(&filter, fetch, 0)
             .await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
 
-        Ok(jobs.iter().map(ContractExecution::from).collect())
+        if let Some((cursor_id, cursor_created_at)) = cursor_key {
+            // `list` returns most-recent-first; resume strictly after the
+            // cursor position (older timestamps, or same timestamp with a
+            // later id for a stable tie-break).
+            jobs.retain(|job| {
+                job.created_at < cursor_created_at
+                    || (job.created_at == cursor_created_at && job.id.to_string() > cursor_id)
+            });
+        }
+
+        let has_next_page = jobs.len() as i64 > page_size;
+        jobs.truncate(page_size as usize);
+
+        let edges: Vec<ContractExecutionEdge> = jobs
+            .iter()
+            .map(|job| ContractExecutionEdge {
+                cursor: encode_cursor(job),
+                node: ContractExecution::from(job),
+            })
+            .collect();
+        let nodes = edges.iter().map(|edge| edge.node.clone()).collect();
+        let end_cursor = edges.last().map(|edge| edge.cursor.clone());
+
+        Ok(ContractExecutionConnection {
+            edges,
+            nodes,
+            page_info: PageInfo {
+                has_next_page,
+                end_cursor,
+            },
+        })
     }
 
     /// SEP-41 token metadata (name/symbol/decimals) for a deployed contract,
@@ -242,14 +372,31 @@ impl QueryRoot {
 // A dedicated `async-graphql-axum` integration isn't used here: its 7.x
 // releases require axum 0.8, while this crate is pinned to axum 0.7. The
 // handler below talks to `async-graphql` directly instead — a GraphQL
-// request/response is just JSON, so this is a thin, dependency-free bridge.
+// request/response is just JSON, so this is a thin bridge without a separate
+// async-graphql-axum integration dependency.
 
-/// `POST /graphql` — executes a GraphQL request against [`Sky Moon ScopeSchema`].
+/// `POST /graphql` — executes a GraphQL request against [`SkyMoonScopeSchema`].
 pub async fn graphql_handler(
-    axum::extract::Extension(schema): axum::extract::Extension<Sky Moon ScopeSchema>,
+    axum::extract::Extension(schema): axum::extract::Extension<SkyMoonScopeSchema>,
+    axum::extract::Extension(max_depth): axum::extract::Extension<usize>,
     axum::Json(request): axum::Json<async_graphql::Request>,
-) -> axum::Json<async_graphql::Response> {
-    axum::Json(schema.execute(request).await)
+) -> impl axum::response::IntoResponse {
+    let response = schema.execute(request).await;
+    let exceeded_depth = response
+        .errors
+        .iter()
+        .any(|error| error.message.to_ascii_lowercase().contains("too deep"));
+    if exceeded_depth {
+        let mut response = response;
+        for error in &mut response.errors {
+            if error.message.to_ascii_lowercase().contains("too deep") {
+                error.message = format!("GraphQL query exceeds the maximum depth of {max_depth}");
+            }
+        }
+        (axum::http::StatusCode::BAD_REQUEST, axum::Json(response))
+    } else {
+        (axum::http::StatusCode::OK, axum::Json(response))
+    }
 }
 
 /// `GET /graphql` — serves the GraphiQL IDE for interactive exploration.
@@ -401,5 +548,41 @@ mod tests {
             CoreJobType::from(JobTypeFilter::OptimizeLimits),
             CoreJobType::OptimizeLimits
         );
+    }
+
+    #[test]
+    fn clamp_page_size_enforces_default_and_maximum() {
+        assert_eq!(clamp_page_size(0), DEFAULT_PAGE_SIZE as i64);
+        assert_eq!(clamp_page_size(-5), DEFAULT_PAGE_SIZE as i64);
+        assert_eq!(clamp_page_size(10), 10);
+        assert_eq!(clamp_page_size(MAX_PAGE_SIZE), MAX_PAGE_SIZE as i64);
+        assert_eq!(clamp_page_size(MAX_PAGE_SIZE + 1), MAX_PAGE_SIZE as i64);
+        assert_eq!(clamp_page_size(i32::MAX), MAX_PAGE_SIZE as i64);
+    }
+
+    #[test]
+    fn cursor_round_trips_through_encode_and_decode() {
+        let payload = JobPayload::Analyze {
+            contract_id: "CABC".to_string(),
+            function_name: "hello".to_string(),
+            args: None,
+            ledger_overrides: None,
+        };
+        let job = base_job(payload, None);
+        let cursor = encode_cursor(&job);
+
+        let (id, created_at) = decode_cursor(&cursor).expect("cursor decodes");
+        assert_eq!(id, job.id.to_string());
+        assert_eq!(created_at, job.created_at);
+    }
+
+    #[test]
+    fn decode_cursor_rejects_malformed_input() {
+        assert!(decode_cursor("not-a-valid-cursor").is_err());
+        let missing_separator = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("abc");
+        assert!(decode_cursor(&missing_separator).is_err());
+        let bad_timestamp =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("id|not-a-timestamp");
+        assert!(decode_cursor(&bad_timestamp).is_err());
     }
 }

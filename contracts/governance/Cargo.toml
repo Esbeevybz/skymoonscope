@@ -1,5 +1,5 @@
 [package]
-name = "sky-moon-scope-governance-contract"
+name = "skymoonscope-governance-contract"
 version = "0.1.0"
 edition = "2021"
 publish = false

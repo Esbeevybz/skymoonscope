@@ -21,11 +21,21 @@ cargo run --manifest-path core/Cargo.toml --bin wasm-profile -- \
 ### Exporting Profiling Results (JSON & CSV)
 
 By default, profiling results are formatted as JSON and printed to standard output.
-You can export results in either **JSON** or **CSV** formats, or save them directly
-to a file using `--output` / `-o`:
+Use `--format` to choose the output format; the accepted values are:
+
+- `json` (default): structured JSON output, suitable for programmatic consumption.
+- `csv`: tabular per-function and resource metrics (see [CSV Columns](#csv-columns) below).
+
+The format can also be inferred from the `--output` / `-o` file extension
+(`.json` or `.csv`), so `--format` is optional when writing to a file.
 
 ```bash
-# Export as CSV to stdout
+# Export as JSON to stdout (explicit --format json)
+cargo run --manifest-path core/Cargo.toml --bin wasm-profile -- \
+  contracts/hello_soroban/target/wasm32-unknown-unknown/release/hello_soroban.wasm \
+  --function hello --format json
+
+# Export as CSV to stdout (explicit --format csv)
 cargo run --manifest-path core/Cargo.toml --bin wasm-profile -- \
   contracts/hello_soroban/target/wasm32-unknown-unknown/release/hello_soroban.wasm \
   --function hello --format csv

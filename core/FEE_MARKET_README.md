@@ -146,6 +146,37 @@ GET /fees/analytics
 }
 ```
 
+## Interpreting Results
+
+The percentile fields in `model_breakdown` describe the distribution of fees paid by transactions in the recent sample window. They are not arbitrary numbers — each one answers a different question about how much you need to bid to be included.
+
+### What Each Percentile Means
+
+| Field | Meaning in a Soroban fee market |
+|-------|---------------------------------|
+| `percentile_50` (p50) | The **median** fee paid by transactions in the sample window. This is the typical, non-congested fee — half of recent transactions paid less, half paid more. It is the baseline for "normal" network conditions. |
+| `percentile_75` (p75) | The fee at which 75% of recent transactions were included. Useful when the network is moderately busy and you want to jump ahead of the bulk of traffic. |
+| `percentile_95` (p95) | The fee at which **95%** of recent transactions were included. This is a high-load fee that clears most congestion and is the right target when you need reliable, fast inclusion. |
+| `percentile_99` (p99) | The **near worst-case** fee observed in the window. Only a handful of transactions paid more. Treat this as a **ceiling for extreme congestion** — you should rarely need to bid this high, and only when guaranteed inclusion during a spike matters more than cost. |
+
+> Note: the `/fees/recommend` and `/fees/analytics` responses expose `percentile_50`, `percentile_75`, and `percentile_95` in `model_breakdown`. The p99 figure is the upper bound of the observed distribution and is best used as a sanity ceiling rather than a routine bid.
+
+### Decision Guide: Choosing a Fee Tier
+
+| Your use case | Recommended tier | Formula | Expected inclusion |
+|---------------|------------------|---------|--------------------|
+| Non-urgent / background work (batch jobs, retries, housekeeping) | **Economy** | `p50 × 0.90` | May take several ledgers; cheapest option |
+| Normal user transactions (wallet transfers, routine contract calls) | **Standard** | `p50 × 1.10` | Typically included within ~3 ledgers |
+| Time-sensitive transactions (user-facing actions, time-boxed operations) | **Priority** | `p75 × 1.10` | Fast inclusion, ahead of typical traffic |
+| Critical transactions that must land in the next ledger, **or** any period of high volatility | **Urgent** | `p95 × 1.10` | Guaranteed next-ledger inclusion in most conditions |
+
+### Before You Rely on a Lower Tier
+
+- **Check `confidence_score`.** A low confidence score (e.g. below ~0.6) usually means too few samples or unstable data — prefer a higher tier until confidence recovers.
+- **Check `market_conditions.volatility` and `coefficient_of_variation`.** When volatility is `high` (or the coefficient of variation is large), the percentiles are less stable; step up to **Priority** or **Urgent** rather than trusting an Economy or Standard bid.
+- **Check `market_conditions.trend`.** A rising trend means today's p50 may be tomorrow's p75 — add margin or move up a tier.
+- **Use p99 as a ceiling, not a target.** If even the Urgent bid (`p95 × 1.10`) is below p99, you are still bidding under the worst-case observed fee; only escalate toward p99 during genuine congestion spikes.
+
 ## Configuration
 
 Add these environment variables to your `.env` file:

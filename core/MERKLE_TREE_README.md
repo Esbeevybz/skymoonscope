@@ -660,6 +660,175 @@ Common causes:
 3. **Root mismatch** — the root posted via `update_root` must have been computed from the same set of leaves in the same order.
 4. **Index off-by-one** — leaf indices are 0-based.
 
+See the [Failure Modes](#failure-modes) section below for a complete list of every condition that makes proof verification return `false`, with example inputs.
+
+---
+
+## Failure Modes
+
+Proof verification returns `false` (never an error) for every failure condition. This section enumerates each branch in `MerkleProof::verify` (off-chain, `core/src/merkle_tree.rs`) and `MerkleTree::verify_proof` (off-chain wrapper), and the equivalent checks in `CrossChainVerifier::verify_message` (on-chain). If your proof fails, match your inputs against the table below.
+
+### Quick reference
+
+| # | Condition | Where it is detected | Result |
+|---|---|---|---|
+| 1 | Empty proof vector (`proof.len() == 0`) | `MerkleProof::verify`, `verify_message` | `false` |
+| 2 | `proof.len() != proof_flags.len()` | `MerkleProof::verify`, `verify_message` | `false` |
+| 3 | Proof length does not match tree depth | `MerkleTree::verify_proof` | `false` |
+| 4 | Leaf is not a 32-byte SHA-256 digest (wrong encoding) | `MerkleProof::verify`, `verify_message` | `false` |
+| 5 | Sibling hash is not 32 bytes | `MerkleProof::verify`, `verify_message` | `false` |
+| 6 | Sibling ordering / flag mismatch | `MerkleProof::verify`, `verify_message` | `false` |
+| 7 | Reconstructed root ≠ stored root | `MerkleProof::verify`, `verify_message` | `false` |
+| 8 | Malformed hex in CLI / contract arguments | `verify_message` argument decoding | invocation error (no `false` returned) |
+| 9 | Leaf index out of range | `MerkleTree::generate_proof` | `Err(...)`, no proof produced |
+
+### 1. Empty proof vector
+
+**Cause:** `proof` is an empty slice. A single-leaf tree has a root equal to the leaf itself, but `MerkleProof::verify` rejects an empty proof rather than accepting the leaf as its own root. This prevents a caller from claiming any leaf is valid by supplying no siblings.
+
+**Example input:**
+```rust
+let leaf = Sha256::digest(b"message_0").to_vec();
+let proof: Vec<Vec<u8>> = vec![];
+let proof_flags: Vec<bool> = vec![];
+let root = leaf.clone(); // root of a 1-leaf tree
+
+assert!(!MerkleProof::verify(&leaf, &proof, &proof_flags, &root));
+```
+
+### 2. `proof` and `proof_flags` length mismatch
+
+**Cause:** Every proof step needs exactly one flag. If `proof.len() != proof_flags.len()`, verification returns `false` immediately instead of silently ignoring trailing entries.
+
+**Example input:**
+```rust
+let leaf = Sha256::digest(b"message_0").to_vec();
+let sibling = Sha256::digest(b"message_1").to_vec();
+let proof = vec![sibling];
+let proof_flags: Vec<bool> = vec![]; // missing flag
+
+assert!(!MerkleProof::verify(&leaf, &proof, &proof_flags, &root));
+```
+
+### 3. Proof length does not match tree depth
+
+**Cause:** `MerkleTree::verify_proof` checks that the proof has exactly as many steps as the leaf's depth in the tree. A proof generated for a different tree (or a truncated/extended proof) will not reconstruct the root. Note that odd-length levels duplicate the last node, so the depth of the last leaf can differ from other leaves — always use the proof returned by `generate_proof(i)` for that specific index.
+
+**Example input:**
+```rust
+// Tree built from 4 leaves has depth 2 for every leaf.
+let (proof, proof_flags) = tree.generate_proof(0).unwrap();
+let truncated = proof[..1].to_vec();          // only 1 of 2 steps
+let truncated_flags = proof_flags[..1].to_vec();
+
+assert!(!tree.verify_proof(0, &truncated, &truncated_flags));
+```
+
+### 4. Wrong leaf encoding (leaf is not a 32-byte digest)
+
+**Cause:** `leaf` must be the raw 32-byte SHA-256 digest of your message. Passing the raw message bytes, a hex string's ASCII bytes, or a digest of the wrong length causes verification to return `false`. The on-chain `verify_message` enforces the same 32-byte length check.
+
+**Example input:**
+```rust
+// Wrong: raw message instead of its hash
+let raw_leaf = b"message_0".to_vec();
+assert!(!MerkleProof::verify(&raw_leaf, &proof, &proof_flags, &root));
+
+// Wrong: hex string bytes instead of decoded digest
+let hex_leaf = hex::encode(Sha256::digest(b"message_0")).into_bytes();
+assert!(!MerkleProof::verify(&hex_leaf, &proof, &proof_flags, &root));
+
+// Correct:
+let leaf = Sha256::digest(b"message_0").to_vec();
+assert!(MerkleProof::verify(&leaf, &proof, &proof_flags, &root));
+```
+
+### 5. Malformed sibling hash
+
+**Cause:** Each entry in `proof` must be exactly 32 bytes. A sibling that is shorter, longer, or empty makes verification return `false`.
+
+**Example input:**
+```rust
+let leaf = Sha256::digest(b"message_0").to_vec();
+let bad_sibling = vec![0u8; 31]; // 31 bytes, not 32
+let proof = vec![bad_sibling];
+let proof_flags = vec![false];
+
+assert!(!MerkleProof::verify(&leaf, &proof, &proof_flags, &root));
+```
+
+### 6. Sibling ordering / flag mismatch
+
+**Cause:** `proof_flags[j] == true` means the sibling is on the **left**: `SHA-256(sibling || current)`. `false` means the sibling is on the **right**: `SHA-256(current || sibling)`. Flipping a flag, or swapping the order of siblings in `proof`, produces a different hash at that step and therefore a different root.
+
+**Example input:**
+```rust
+let (proof, proof_flags) = tree.generate_proof(1).unwrap();
+
+// Correct flags verify:
+assert!(MerkleProof::verify(&leaves[1], &proof, &proof_flags, &tree.root));
+
+// Flipped flags do not:
+let flipped: Vec<bool> = proof_flags.iter().map(|f| !f).collect();
+assert!(!MerkleProof::verify(&leaves[1], &proof, &flipped, &tree.root));
+```
+
+### 7. Root mismatch
+
+**Cause:** The reconstructed root does not equal the stored root. This happens when the proof was generated against a different tree, the leaves were reordered, a leaf was updated after the proof was generated, or the root posted on-chain is stale.
+
+**Example input:**
+```rust
+let (proof, proof_flags) = tree.generate_proof(0).unwrap();
+
+// A root from a different tree (or a stale root) fails:
+let other_root = [0xABu8; 32];
+assert!(!MerkleProof::verify(&leaves[0], &proof, &proof_flags, &other_root));
+```
+
+### 8. Malformed hex in CLI / contract arguments
+
+**Cause:** When calling `verify_message` via `soroban-cli`, `--leaf`, `--proof` entries, and `--proof_flags` are decoded from hex/JSON. A string that is not valid hex, has an odd number of hex digits, or decodes to a length other than 32 bytes causes the invocation to fail during argument decoding — you get a contract invocation error, not a `false` return. Always pass lowercase hex of the raw 32-byte digest (e.g. `hex::encode(&leaf)`), not the `"0x"`-prefixed form.
+
+**Example input:**
+```bash
+# Malformed: odd number of hex digits
+soroban contract invoke ... -- verify_message \
+  --leaf "abc" --proof '[]' --proof_flags '[]'
+# → invocation error (invalid hex / wrong length)
+
+# Malformed: 0x prefix is not accepted by hex decoding
+soroban contract invoke ... -- verify_message \
+  --leaf "0x2222...2222" --proof '[]' --proof_flags '[]'
+# → invocation error
+```
+
+### 9. Leaf index out of range (proof generation)
+
+**Cause:** `MerkleTree::generate_proof(index)` returns `Err` when `index >= leaf_count()`. No proof is produced, so there is nothing to verify. Leaf indices are 0-based.
+
+**Example input:**
+```rust
+let mut tree = MerkleTree::new(32);
+tree.build(vec![
+    Sha256::digest(b"message_0").to_vec(),
+    Sha256::digest(b"message_1").to_vec(),
+]).unwrap();
+
+assert!(tree.generate_proof(2).is_err()); // only indices 0 and 1 exist
+```
+
+### Debugging checklist
+
+If a proof returns `false`:
+
+1. Confirm `leaf` is `Sha256::digest(message).to_vec()` — exactly 32 bytes, no hex encoding.
+2. Confirm `proof.len() == proof_flags.len()` and `proof.len() > 0`.
+3. Confirm every sibling in `proof` is 32 bytes.
+4. Confirm `proof_flags` came from the same `generate_proof(i)` call as `proof` — do not reorder or flip them.
+5. Confirm the root on-chain matches `tree.get_root_hex()` for the current leaf set and ordering.
+6. Re-generate the proof after any `append_leaves`, `update_leaf`, or `update_leaves` call.
+
 ### Root differs between runs
 `MerkleTree` is deterministic given the same leaves in the same order. If the root changes, the leaf list or ordering changed.
 

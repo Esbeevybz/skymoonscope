@@ -160,6 +160,63 @@ struct DeliveryPayload<'a> {
     event: &'a ContractEvent,
 }
 
+/// Environment variable controlling whether `source_account` fields in event
+/// payloads are replaced with a hash before delivery. Defaults to `true`.
+pub const REDACT_SOURCE_ACCOUNT_ENV: &str = "WEBHOOK_REDACT_SOURCE_ACCOUNT";
+
+/// Returns whether source-account redaction is enabled. Defaults to `true`
+/// when the environment variable is unset or unparseable.
+pub fn redact_source_account_enabled() -> bool {
+    std::env::var(REDACT_SOURCE_ACCOUNT_ENV)
+        .ok()
+        .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(true)
+}
+
+/// Hashes a source account identifier so webhook consumers never receive the
+/// raw PII value.
+pub fn hash_source_account(account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(account.as_bytes());
+    format!("sha256:{}", hex::encode(digest))
+}
+
+/// Recursively replaces any `source_account` string field in a JSON value with
+/// its hash. Non-string values are left untouched.
+fn redact_source_accounts(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(account)) = map.get("source_account") {
+                let hashed = hash_source_account(account);
+                map.insert("source_account".to_string(), Value::String(hashed));
+            }
+            for child in map.values_mut() {
+                redact_source_accounts(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_source_accounts(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns a copy of the event with `source_account` fields redacted when
+/// redaction is enabled.
+fn event_for_delivery(event: &ContractEvent, redact: bool) -> ContractEvent {
+    let mut event = event.clone();
+    if redact {
+        redact_source_accounts(&mut event.payload);
+    }
+    event
+}
+
 #[derive(Clone, Default)]
 pub struct SubscriptionRegistry {
     subscriptions: Arc<RwLock<HashMap<Uuid, ContractSubscription>>>,
@@ -370,10 +427,11 @@ async fn deliver(
     event: &ContractEvent,
 ) -> Result<(), WebhookError> {
     let delivery_id = Uuid::new_v4();
+    let redacted_event = event_for_delivery(event, redact_source_account_enabled());
     let body = serde_json::to_vec(&DeliveryPayload {
         delivery_id,
         subscription_id: subscription.id,
-        event,
+        event: &redacted_event,
     })?;
     let mut last_error = "delivery was not attempted".to_string();
     let mut attempts = 0;
