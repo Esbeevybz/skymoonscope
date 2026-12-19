@@ -29,7 +29,18 @@ jobs:
       - run: echo "Skipping repo-wide Rust CI jobs for this branch."
 
   # --------------------------------------------------------------------------
-  # Job 0: Cargo Check (fast compile check for all targets)
+  # Job 0: Configuration Validation (env var completeness)
+  # --------------------------------------------------------------------------
+  config_validation:
+    name: Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate environment variable documentation
+        run: core/scripts/check-env-completeness.sh
+
+  # --------------------------------------------------------------------------
+  # Job 1: Cargo Check (fast compile check for all targets)
   # --------------------------------------------------------------------------
   check:
     if: >-
@@ -64,7 +75,7 @@ jobs:
         run: cargo check --locked --all-targets
 
   # --------------------------------------------------------------------------
-  # Job 1: Formatter Check (Rust)
+  # Job 2: Formatter Check (Rust)
   # --------------------------------------------------------------------------
   fmt:
     if: >-
@@ -89,7 +100,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   # --------------------------------------------------------------------------
-  # Job 2: Clippy (Linting)
+  # Job 3: Clippy (Linting)
   # --------------------------------------------------------------------------
   clippy:
     if: >-
@@ -128,7 +139,7 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   # --------------------------------------------------------------------------
-  # Job 3: Tests (Unit & Integration)
+  # Job 4: Tests (Unit & Integration)
   # --------------------------------------------------------------------------
   test:
     if: >-
@@ -165,7 +176,7 @@ jobs:
         run: cargo test --locked
 
   # --------------------------------------------------------------------------
-  # Job 3b: Benchmarks (compile only)
+  # Job 4b: Benchmarks (compile only)
   # --------------------------------------------------------------------------
   #
   # The Criterion benchmarks under `core/benches/` were compiled by no job at
@@ -207,7 +218,7 @@ jobs:
         run: cargo bench --locked --no-run --manifest-path core/Cargo.toml
 
   # --------------------------------------------------------------------------
-  # Job 4: Frontend (Lint & Typecheck)
+  # Job 5: Frontend (Lint & Typecheck)
   # --------------------------------------------------------------------------
   frontend:
     name: Frontend Check
@@ -251,7 +262,7 @@ jobs:
           sarif_file: semgrep.sarif
 
   # --------------------------------------------------------------------------
-  # Job 5: E.E. End-to-End Tests (Playwright)
+  # Job 6: E.E. End-to-End Tests (Playwright)
   # --------------------------------------------------------------------------
   e2e:
     name: E.E. Tests
