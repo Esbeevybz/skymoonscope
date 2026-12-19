@@ -341,10 +341,18 @@ struct ScanAccumulator {
     branches: Vec<BranchInfo>,
     max_depth: usize,
     breakdown: BranchTypeBreakdown,
+    /// Conservative upper bound on distinct execution paths, computed during
+    /// the same single pass over the instruction stream.
+    estimated_paths: usize,
 }
 
 /// Walk the raw function-body bytes (including the local-variable header) and
 /// identify every branch-generating instruction.
+///
+/// This is the single combined pass over the instruction stream: branch
+/// inventory, nesting depth, per-category breakdown and the forward-dataflow
+/// path estimate are all collected together, so analysis cost is linear in the
+/// number of instructions.
 fn scan_function_body(body: &[u8]) -> ScanAccumulator {
     let mut s = Scanner::new(body);
     let mut acc = ScanAccumulator::default();
@@ -359,6 +367,11 @@ fn scan_function_body(body: &[u8]) -> ScanAccumulator {
     let mut depth: usize = 0;
     let mut branch_id: usize = 0;
 
+    // Forward dataflow state (see `estimate_paths_via_dataflow`).
+    let mut stack: Vec<DataflowFrame> = Vec::new();
+    let mut reachable = true;
+    let mut reachable_branches = 0usize;
+
     while s.remaining() > 0 {
         let opcode = match s.read_byte() {
             Some(b) => b,
@@ -370,6 +383,11 @@ fn scan_function_body(body: &[u8]) -> ScanAccumulator {
                 s.skip_leb128(); // blocktype
                 depth += 1;
                 acc.max_depth = acc.max_depth.max(depth);
+                stack.push(DataflowFrame {
+                    kind: FrameKind::Block,
+                    reachable_entry: reachable,
+                    after_reachable: false,
+                });
             }
             OP_LOOP => {
                 s.skip_leb128(); // blocktype
@@ -383,6 +401,14 @@ fn scan_function_body(body: &[u8]) -> ScanAccumulator {
                 });
                 acc.breakdown.loops += 1;
                 branch_id += 1;
+                if reachable {
+                    reachable_branches += 1;
+                }
+                stack.push(DataflowFrame {
+                    kind: FrameKind::Loop,
+                    reachable_entry: reachable,
+                    after_reachable: false,
+                });
             }
             OP_IF => {
                 s.skip_leb128(); // blocktype
@@ -396,18 +422,41 @@ fn scan_function_body(body: &[u8]) -> ScanAccumulator {
                 });
                 acc.breakdown.conditionals += 1;
                 branch_id += 1;
+                if reachable {
+                    reachable_branches += 1;
+                }
+                stack.push(DataflowFrame {
+                    kind: FrameKind::If,
+                    reachable_entry: reachable,
+                    after_reachable: false,
+                });
             }
             OP_ELSE => {
                 // No immediate; just marks the else arm — already counted with `if`.
+                if let Some(frame) = stack.last_mut() {
+                    if frame.kind == FrameKind::If {
+                        frame.after_reachable = frame.after_reachable || reachable;
+                        reachable = frame.reachable_entry;
+                    }
+                }
             }
             OP_END => {
                 depth = depth.saturating_sub(1);
+                if let Some(frame) = stack.pop() {
+                    reachable = (frame.reachable_entry && reachable) || frame.after_reachable;
+                } else {
+                    reachable = false;
+                }
             }
             OP_BR => {
-                s.skip_leb128(); // label depth — unconditional jump, no new branch point
+                let label = s.read_leb128_u32().unwrap_or(0) as usize;
+                if reachable {
+                    mark_branch_target(&mut stack, label);
+                }
+                reachable = false;
             }
             OP_BR_IF => {
-                s.skip_leb128(); // label depth
+                let label = s.read_leb128_u32().unwrap_or(0) as usize;
                 acc.branches.push(BranchInfo {
                     branch_id,
                     branch_type: BranchType::BranchIf,
@@ -416,12 +465,25 @@ fn scan_function_body(body: &[u8]) -> ScanAccumulator {
                 });
                 acc.breakdown.branch_ifs += 1;
                 branch_id += 1;
+                if reachable {
+                    mark_branch_target(&mut stack, label);
+                    reachable_branches += 1;
+                }
             }
             OP_BR_TABLE => {
                 // Followed by a count and (count + 1) label indices.
                 let n = s.read_leb128_u32().unwrap_or(0);
-                for _ in 0..=n {
-                    s.skip_leb128();
+                if reachable {
+                    for _ in 0..=n {
+                        if let Some(label) = s.read_leb128_u32() {
+                            mark_branch_target(&mut stack, label as usize);
+                        }
+                    }
+                    reachable_branches += 1;
+                } else {
+                    for _ in 0..=n {
+                        s.skip_leb128();
+                    }
                 }
                 acc.branches.push(BranchInfo {
                     branch_id,
@@ -431,6 +493,7 @@ fn scan_function_body(body: &[u8]) -> ScanAccumulator {
                 });
                 acc.breakdown.branch_tables += 1;
                 branch_id += 1;
+                reachable = false;
             }
             OP_RETURN => {
                 // An explicit return before the final `end` is a diverging path.
@@ -444,76 +507,22 @@ fn scan_function_body(body: &[u8]) -> ScanAccumulator {
                     acc.breakdown.early_returns += 1;
                     branch_id += 1;
                 }
-            }
-            OP_CALL => {
-                s.skip_leb128(); // function index
-            }
-            OP_CALL_INDIRECT => {
-                s.skip_leb128(); // type index
-                s.skip_leb128(); // table index
-            }
-
-            // ── Reference instructions ────────────────────────────────────
-            0x25 | 0x26 => {
-                s.skip_leb128(); // table index (table.get / table.set)
-            }
-
-            // ── Variable instructions (local / global) ────────────────────
-            0x20..=0x24 => {
-                s.skip_leb128(); // local/global index
-            }
-
-            // ── Memory instructions (alignment + offset immediates) ────────
-            // i32.load … i64.store32
-            0x28..=0x3E => {
-                s.skip_leb128(); // alignment
-                s.skip_leb128(); // offset
-            }
-            // memory.size, memory.grow
-            0x3F | 0x40 => {
-                s.skip_leb128(); // memory index
-            }
-
-            // ── Numeric constants ─────────────────────────────────────────
-            0x41 => {
-                s.skip_leb128(); // i32.const
-            }
-            0x42 => {
-                s.skip_leb128(); // i64.const (signed LEB-128, but width is the same)
-            }
-            0x43 => {
-                s.skip(4); // f32.const
-            }
-            0x44 => {
-                s.skip(8); // f64.const
-            }
-
-            // ── Bulk-memory / SIMD prefix byte ────────────────────────────
-            0xFC => {
-                // Sub-opcode decides whether extra immediates follow.
-                let sub = s.read_leb128_u32().unwrap_or(0);
-                match sub {
-                    // memory.init, memory.copy, memory.fill, table.init, etc.
-                    8 | 10 | 12 => {
-                        s.skip_leb128(); // seg/elem index
-                        s.skip_leb128(); // dst memory/table index
-                    }
-                    9 | 11 | 13..=17 => {
-                        s.skip_leb128(); // single immediate
-                    }
-                    _ => {} // other sub-opcodes have no or variable immediates; best-effort
+                if reachable {
+                    reachable_branches += 1;
                 }
+                reachable = false;
             }
-
-            // ── SIMD prefix byte ──────────────────────────────────────────
-            0xFD => {
-                s.skip_leb128(); // SIMD sub-opcode (some have memory immediates, but we stop here)
-            }
-
-            // ── All other opcodes have no immediates ──────────────────────
-            _ => {}
+            _ => skip_instruction_immediates(&mut s, opcode),
         }
     }
+
+    // Convert the reachable branch count into the same capped exponential
+    // upper bound used previously, but now only reachable branches participate.
+    acc.estimated_paths = if reachable_branches == 0 {
+        1
+    } else {
+        (2usize.saturating_pow(reachable_branches.min(6) as u32)).min(MAX_ESTIMATED_PATHS)
+    };
 
     acc
 }
@@ -646,126 +655,8 @@ fn mark_branch_target(stack: &mut [DataflowFrame], depth: usize) {
 /// estimator but without iterating over unreachable branches. The result is
 /// capped at [`MAX_ESTIMATED_PATHS`].
 fn estimate_paths_via_dataflow(body: &[u8]) -> usize {
-    let mut s = Scanner::new(body);
-
-    // Skip local declarations: count (LEB128) × (count, valtype) pairs.
-    let local_groups = s.read_leb128_u32().unwrap_or(0);
-    for _ in 0..local_groups {
-        s.skip_leb128(); // count of locals in group
-        s.skip(1); // value type byte
-    }
-
-    let mut stack: Vec<DataflowFrame> = Vec::new();
-    let mut reachable = true;
-    let mut reachable_branches = 0usize;
-
-    while s.remaining() > 0 {
-        let opcode = match s.read_byte() {
-            Some(b) => b,
-            None => break,
-        };
-
-        match opcode {
-            OP_BLOCK => {
-                s.skip_leb128(); // blocktype
-                stack.push(DataflowFrame {
-                    kind: FrameKind::Block,
-                    reachable_entry: reachable,
-                    after_reachable: false,
-                });
-            }
-            OP_LOOP => {
-                s.skip_leb128(); // blocktype
-                if reachable {
-                    reachable_branches += 1;
-                }
-                stack.push(DataflowFrame {
-                    kind: FrameKind::Loop,
-                    reachable_entry: reachable,
-                    after_reachable: false,
-                });
-            }
-            OP_IF => {
-                s.skip_leb128(); // blocktype
-                if reachable {
-                    reachable_branches += 1;
-                }
-                stack.push(DataflowFrame {
-                    kind: FrameKind::If,
-                    reachable_entry: reachable,
-                    after_reachable: false,
-                });
-            }
-            OP_ELSE => {
-                // The then-branch ends here; record whether it fell through,
-                // then start evaluating the else-branch with the same entry
-                // reachability. `else` outside an `if` is malformed — ignore it.
-                if let Some(frame) = stack.last_mut() {
-                    if frame.kind == FrameKind::If {
-                        frame.after_reachable = frame.after_reachable || reachable;
-                        reachable = frame.reachable_entry;
-                    }
-                }
-            }
-            OP_END => {
-                if let Some(frame) = stack.pop() {
-                    // After the block: reachable if the block body fell through
-                    // *or* a branch targeted this block's end, provided the
-                    // block entry itself was reachable.
-                    reachable = (frame.reachable_entry && reachable) || frame.after_reachable;
-                } else {
-                    // Extra end for the function itself; nothing follows.
-                    reachable = false;
-                }
-            }
-            OP_BR => {
-                let depth = s.read_leb128_u32().unwrap_or(0) as usize;
-                if reachable {
-                    mark_branch_target(&mut stack, depth);
-                }
-                reachable = false;
-            }
-            OP_BR_IF => {
-                let depth = s.read_leb128_u32().unwrap_or(0) as usize;
-                if reachable {
-                    mark_branch_target(&mut stack, depth);
-                    reachable_branches += 1;
-                }
-                // fall-through remains reachable
-            }
-            OP_BR_TABLE => {
-                let n = s.read_leb128_u32().unwrap_or(0) as usize;
-                if reachable {
-                    for _ in 0..=n {
-                        if let Some(depth) = s.read_leb128_u32() {
-                            mark_branch_target(&mut stack, depth as usize);
-                        }
-                    }
-                    reachable_branches += 1;
-                } else {
-                    for _ in 0..=n {
-                        s.skip_leb128();
-                    }
-                }
-                reachable = false;
-            }
-            OP_RETURN => {
-                if reachable {
-                    reachable_branches += 1;
-                }
-                reachable = false;
-            }
-            _ => skip_instruction_immediates(&mut s, opcode),
-        }
-    }
-
-    // Convert the reachable branch count into the same capped exponential
-    // upper bound used previously, but now only reachable branches participate.
-    if reachable_branches == 0 {
-        1
-    } else {
-        (2usize.saturating_pow(reachable_branches.min(6) as u32)).min(MAX_ESTIMATED_PATHS)
-    }
+    // Delegates to the single combined pass so the body is walked exactly once.
+    scan_function_body(body).estimated_paths
 }
 
 /// Maximum value reported by the path-estimation dataflow analysis.
@@ -894,15 +785,15 @@ pub fn analyze_wasm_branches(
     let (total_branch_count, max_nesting_depth, branch_type_breakdown, branches, estimated_paths) =
         match extract_function_body(&wasm_bytes, &function_name) {
             Some(body) => {
+                // Single combined pass: branch inventory, nesting depth,
+                // breakdown and the forward-dataflow path estimate are all
+                // collected in one linear walk of the instruction stream.
                 let acc = scan_function_body(body);
                 let total = acc.branches.len();
                 let depth = acc.max_depth;
                 let breakdown = acc.breakdown;
                 let branches = acc.branches;
-                // Forward dataflow estimate avoids the O(2^N) cost of enumerating
-                // every path; it processes each instruction once and caps the
-                // reported bound.
-                let estimated = estimate_paths_via_dataflow(body);
+                let estimated = acc.estimated_paths;
                 (total, depth, breakdown, branches, estimated)
             }
             None => {
@@ -1525,5 +1416,62 @@ mod tests {
             "should detect the early return"
         );
         assert!(acc.max_depth >= 1);
+    }
+
+    #[test]
+    fn test_single_pass_linear_on_large_body() {
+        // Build a large synthetic body (~100k instructions) mixing plain
+        // instructions and branches, and assert the combined pass stays
+        // linear: doubling the input roughly doubles the time.
+        fn build_body(repeats: usize) -> Vec<u8> {
+            let mut body: Vec<u8> = vec![0x00]; // 0 local groups
+            for i in 0..repeats {
+                // A few plain instructions (no immediates) plus a branch.
+                body.push(0x01); // nop
+                body.push(0x01); // nop
+                body.push(0x01); // nop
+                if i % 2 == 0 {
+                    body.push(OP_IF);
+                    body.push(0x40);
+                    body.push(OP_END);
+                } else {
+                    body.push(OP_BLOCK);
+                    body.push(0x40);
+                    body.push(OP_BR_IF);
+                    body.push(0x00);
+                    body.push(OP_END);
+                }
+            }
+            body.push(OP_END); // end of function
+            body
+        }
+
+        let small = build_body(5_000);
+        let large = build_body(10_000);
+
+        let t0 = std::time::Instant::now();
+        let acc_small = scan_function_body(&small);
+        let small_elapsed = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let acc_large = scan_function_body(&large);
+        let large_elapsed = t1.elapsed();
+
+        // Sanity: all metrics are produced by the single pass.
+        assert_eq!(acc_small.branches.len(), 5_000);
+        assert_eq!(acc_large.branches.len(), 10_000);
+        assert!(acc_large.max_depth >= 1);
+        assert!(acc_large.estimated_paths >= 1);
+
+        // Linear behaviour: 2x input should not take dramatically more than
+        // 2x the time. Allow a generous factor for scheduler noise.
+        let small_ns = small_elapsed.as_nanos().max(1);
+        let large_ns = large_elapsed.as_nanos();
+        assert!(
+            large_ns <= small_ns * 6,
+            "expected roughly linear scaling, got small={:?} large={:?}",
+            small_elapsed,
+            large_elapsed
+        );
     }
 }

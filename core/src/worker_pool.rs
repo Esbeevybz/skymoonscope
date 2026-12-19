@@ -135,6 +135,18 @@ impl EventWorkerPool {
         Self::new_with_drain_timeout(worker_threads, DEFAULT_DRAIN_TIMEOUT)
     }
 
+    /// Initializes a fixed-size pool sized for simulation jobs.
+    ///
+    /// The pool is created with `size` worker threads and a queue capacity of
+    /// `size` (clamped to at least one), matching the semantics of
+    /// [`EventWorkerPool::new`]. Callers such as `SimulationService` should
+    /// derive `size` from the `SIMULATION_WORKER_POOL_SIZE` environment
+    /// variable so burst load is bounded by a fixed worker set instead of
+    /// spawning an unbounded number of tasks.
+    pub fn for_simulations(size: usize) -> std::io::Result<Self> {
+        Self::new(size)
+    }
+
     /// Initializes a pool with a configurable maximum shutdown drain duration.
     pub fn new_with_drain_timeout(
         worker_threads: usize,
@@ -408,6 +420,18 @@ mod tests {
             pool_result.is_ok(),
             "Worker pool should initialize successfully"
         );
+    }
+
+    #[test]
+    fn test_for_simulations_pool_runs_tasks() {
+        let pool = EventWorkerPool::for_simulations(2).expect("Failed to create pool");
+
+        let result = pool.runtime.block_on(async {
+            let handle = pool.spawn(async { 7 * 6 }).unwrap();
+            handle.await.unwrap()
+        });
+
+        assert_eq!(result, 42);
     }
 
     #[test]

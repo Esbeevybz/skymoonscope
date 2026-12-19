@@ -149,6 +149,16 @@ fn default_disk_cache_path() -> String {
     String::new()
 }
 
+/// Compress L2 disk cache entries with zstd before writing (issue #747).
+fn default_disk_cache_compress() -> bool {
+    true
+}
+
+/// Fixed-size worker pool used to dispatch simulation requests (issue #748).
+fn default_simulation_worker_pool_size() -> usize {
+    4
+}
+
 fn default_max_ledger_age() -> u32 {
     100
 }
@@ -180,6 +190,18 @@ fn default_circuit_breaker_cooldown_secs() -> u64 {
     300
 }
 
+/// Number of failed authentication attempts from a single IP before that IP is
+/// temporarily blocked (issue #752).
+fn default_auth_max_failed_attempts() -> u32 {
+    5
+}
+
+/// How long (seconds) an IP stays blocked after exceeding the failed-attempt
+/// threshold (issue #752). Default: 900 (15 minutes).
+fn default_auth_block_duration_secs() -> u64 {
+    900
+}
+
 // ---------------------------------------------------------------------------
 // AppConfig struct
 // ---------------------------------------------------------------------------
@@ -197,6 +219,12 @@ pub struct AppConfig {
     /// Env: `SERVER_PORT` · Default: `8080`
     #[serde(default = "default_server_port")]
     pub server_port: u16,
+
+    /// When `true`, the server is served exclusively over HTTPS and all
+    /// responses carry the `Strict-Transport-Security` header (issue #757).
+    /// Env: `HTTPS_ONLY` · Default: `false`
+    #[serde(default = "default_https_only")]
+    pub https_only: bool,
 
     // --- Logging ---
 
@@ -249,6 +277,27 @@ pub struct AppConfig {
     /// When absent a throwaway dev key is generated on startup.
     /// Env: `JWT_PRIVATE_KEY` · Default: `None`
     pub jwt_private_key: Option<String>,
+
+    /// Redis key holding the JWT `token_version` counter (issue #759).
+    /// Incrementing this counter instantly invalidates all previously issued
+    /// tokens, since each JWT embeds the version it was minted with.
+    /// Env: `TOKEN_VERSION_REDIS_KEY` · Default: `"auth:token_version"`
+    #[serde(default = "default_token_version_redis_key")]
+    pub token_version_redis_key: String,
+
+    // --- Metrics endpoint auth (issue #763) ---
+
+    /// Bearer token required to access the `/metrics` endpoint.
+    /// When absent, access is governed by `metrics_allowed_ips` only.
+    /// Env: `METRICS_AUTH_TOKEN` · Default: `None`
+    #[serde(default)]
+    pub metrics_auth_token: Option<String>,
+
+    /// Comma-separated list of IP addresses allowed to access `/metrics`
+    /// without a bearer token. Empty → no IP allowlist.
+    /// Env: `METRICS_ALLOWED_IPS` · Default: `""`
+    #[serde(default)]
+    pub metrics_allowed_ips: String,
 
     // --- CORS ---
 
@@ -333,6 +382,12 @@ pub struct AppConfig {
     #[serde(default = "default_simulation_mode")]
     pub simulation_mode: String,
 
+    /// Number of workers in the fixed-size simulation dispatch pool.
+    /// Requests are queued to this pool instead of spawning a task per request.
+    /// Env: `SIMULATION_WORKER_POOL_SIZE` · Default: `4`
+    #[serde(default = "default_simulation_worker_pool_size")]
+    pub simulation_worker_pool_size: usize,
+
     // --- Job queue ---
 
     /// Per-job timeout in seconds.
@@ -392,6 +447,12 @@ pub struct AppConfig {
     #[serde(default = "default_disk_cache_path")]
     pub disk_cache_path: String,
 
+    /// Compress L2 disk cache entries with zstd before writing and decompress on read.
+    /// Set to `false` to store entries uncompressed.
+    /// Env: `DISK_CACHE_COMPRESS` · Default: `true`
+    #[serde(default = "default_disk_cache_compress")]
+    pub disk_cache_compress: bool,
+
     /// Maximum ledger age (in ledgers) before an L2 cache entry is treated as stale.
     /// Env: `MAX_LEDGER_AGE` · Default: `100`
     #[serde(default = "default_max_ledger_age")]
@@ -439,6 +500,10 @@ pub struct AppConfig {
 
 fn default_app_env() -> String {
     "development".to_string()
+}
+
+fn default_token_version_redis_key() -> String {
+    "auth:token_version".to_string()
 }
 
 fn default_ledger_cache_ttl_secs() -> u64 {
@@ -544,6 +609,22 @@ impl AppConfig {
             );
         }
 
+        // Metrics endpoint must be protected in production (issue #763).
+        if self
+            .metrics_auth_token
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+            && self.metrics_allowed_ips.trim().is_empty()
+        {
+            errors.push(
+                "METRICS_AUTH_TOKEN: must be set (or METRICS_ALLOWED_IPS configured) in \
+                 production so the /metrics endpoint is not publicly accessible."
+                    .to_string(),
+            );
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -594,6 +675,7 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
         .add_source(config::Environment::default())
         // ---- Compiled-in defaults (lowest priority) ----
         .set_default("server_port", default_server_port())?
+        .set_default("https_only", default_https_only())?
         .set_default("rust_log", default_rust_log())?
         .set_default("log_format_json", default_log_format_json())?
         .set_default("soroban_rpc_url", default_soroban_rpc_url())?
@@ -613,9 +695,21 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
             "circuit_breaker_cooldown_secs",
             default_circuit_breaker_cooldown_secs(),
         )?
+        .set_default(
+            "auth_max_failed_attempts",
+            default_auth_max_failed_attempts(),
+        )?
+        .set_default(
+            "auth_block_duration_secs",
+            default_auth_block_duration_secs(),
+        )?
         .set_default("health_check_interval_secs", default_health_check_interval_secs())?
         .set_default("gossip_interval_secs", default_gossip_interval_secs())?
         .set_default("simulation_timeout_secs", default_simulation_timeout_secs())?
+        .set_default(
+            "simulation_worker_pool_size",
+            default_simulation_worker_pool_size(),
+        )?
         .set_default("max_total_retry_duration_secs", default_max_total_retry_duration_secs())?
         .set_default("job_timeout_secs", default_job_timeout_secs())?
         .set_default("max_concurrent_jobs", default_max_concurrent_jobs())?
@@ -635,12 +729,15 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
             default_emergency_verification_paused(),
         )?
         .set_default("disk_cache_path", default_disk_cache_path())?
+        .set_default("disk_cache_compress", default_disk_cache_compress())?
         .set_default("max_ledger_age", default_max_ledger_age())?
         .set_default("ledger_cache_ttl_secs", default_ledger_cache_ttl_secs())?
         .set_default("event_bus_capacity", default_event_bus_capacity())?
         .set_default("cors_allowed_origins", "")?
         .set_default("allowed_origins", "")?
         .set_default("inbound_webhook_secret", "")?
+        .set_default("token_version_redis_key", default_token_version_redis_key())?
+        .set_default("metrics_allowed_ips", "")?
         .set_default(
             "webhook_timestamp_tolerance_secs",
             crate::webhook_validation::default_timestamp_tolerance_secs(),
@@ -753,6 +850,7 @@ mod tests {
         // These keys must not be set by the outer test environment.
         let keys = vec![
             "SERVER_PORT",
+            "HTTPS_ONLY",
             "RUST_LOG",
             "SOROBAN_RPC_URL",
             "NETWORK_PASSPHRASE",
@@ -768,6 +866,7 @@ mod tests {
         let cfg = load_config().expect("load_config should succeed with defaults");
 
         assert_eq!(cfg.server_port, 8080);
+        assert!(!cfg.https_only);
         assert_eq!(cfg.rust_log, "info");
         assert_eq!(cfg.soroban_rpc_url, "https://soroban-testnet.stellar.org");
         assert_eq!(
@@ -777,6 +876,20 @@ mod tests {
         assert_eq!(cfg.database_url, "sqlite://Sky Moon Scope.db");
         assert_eq!(cfg.ledger_cache_ttl_secs, 300);
         assert!(!cfg.is_production());
+    }
+
+    #[test]
+    fn https_only_defaults_to_false_and_can_be_enabled_from_env() {
+        let _guard = EnvGuard(vec!["HTTPS_ONLY".into(), "APP_ENV".into()]);
+        env::remove_var("HTTPS_ONLY");
+        env::set_var("APP_ENV", "development");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert!(!cfg.https_only);
+
+        env::set_var("HTTPS_ONLY", "true");
+        let cfg = load_config().expect("load_config should succeed");
+        assert!(cfg.https_only);
     }
 
     #[test]
@@ -815,6 +928,32 @@ mod tests {
         let cfg = load_config().expect("load_config should succeed");
         assert_eq!(cfg.circuit_breaker_threshold, 5);
         assert_eq!(cfg.circuit_breaker_cooldown_secs, 30);
+    }
+
+    #[test]
+    fn disk_cache_compress_defaults_to_true_and_can_be_disabled() {
+        let _guard = EnvGuard(vec!["DISK_CACHE_COMPRESS".into()]);
+        env::remove_var("DISK_CACHE_COMPRESS");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert!(cfg.disk_cache_compress);
+
+        env::set_var("DISK_CACHE_COMPRESS", "false");
+        let cfg = load_config().expect("load_config should succeed");
+        assert!(!cfg.disk_cache_compress);
+    }
+
+    #[test]
+    fn simulation_worker_pool_size_defaults_and_can_be_overridden() {
+        let _guard = EnvGuard(vec!["SIMULATION_WORKER_POOL_SIZE".into()]);
+        env::remove_var("SIMULATION_WORKER_POOL_SIZE");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert_eq!(cfg.simulation_worker_pool_size, 4);
+
+        env::set_var("SIMULATION_WORKER_POOL_SIZE", "12");
+        let cfg = load_config().expect("load_config should succeed");
+        assert_eq!(cfg.simulation_worker_pool_size, 12);
     }
 
     #[test]
@@ -920,17 +1059,23 @@ mod tests {
             rpc_providers: String::new(),
             allowed_origins: String::new(),
             inbound_webhook_secret: String::new(),
+            token_version_redis_key: "auth:token_version".to_string(),
+            metrics_auth_token: Some("metrics-secret".to_string()),
+            metrics_allowed_ips: String::new(),
             webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
             registry_seed_peers: String::new(),
             circuit_breaker_threshold: 3,
             circuit_breaker_cooldown_secs: 300,
+            auth_max_failed_attempts: 5,
+            auth_block_duration_secs: 900,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
             max_total_retry_duration_secs: 300,
             simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
             job_timeout_secs: 300,
             max_concurrent_jobs: 10,
             event_worker_threads: 4,
@@ -939,6 +1084,7 @@ mod tests {
             fee_analysis_enabled: true,
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
+            disk_cache_compress: true,
             max_ledger_age: 100,
             ledger_cache_ttl_secs: 300,
             max_concurrent_simulations_per_key: 8,
@@ -965,17 +1111,23 @@ mod tests {
             redis_url: "redis://127.0.0.1:6379".to_string(),
             rpc_providers: String::new(),
             inbound_webhook_secret: String::new(),
+            token_version_redis_key: "auth:token_version".to_string(),
+            metrics_auth_token: None,
+            metrics_allowed_ips: String::new(),
             webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
             registry_seed_peers: String::new(),
             circuit_breaker_threshold: 3,
             circuit_breaker_cooldown_secs: 300,
+            auth_max_failed_attempts: 5,
+            auth_block_duration_secs: 900,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
             max_total_retry_duration_secs: 300,
             simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
             job_timeout_secs: 300,
             max_concurrent_jobs: 10,
             event_worker_threads: 4,
@@ -984,6 +1136,7 @@ mod tests {
             fee_analysis_enabled: true,
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
+            disk_cache_compress: true,
             max_ledger_age: 100,
             ledger_cache_ttl_secs: 300,
             max_concurrent_simulations_per_key: 8,
@@ -997,11 +1150,12 @@ mod tests {
             // All misconfigured fields must be reported in one shot.
             assert_eq!(
                 errors.len(),
-                6,
-                "expected 6 validation errors, got {}: {errors:#?}",
+                7,
+                "expected 7 validation errors, got {}: {errors:#?}",
                 errors.len()
             );
             assert!(errors.iter().any(|error| error.contains("SERVER_PORT")));
+            assert!(errors.iter().any(|error| error.contains("METRICS_AUTH_TOKEN")));
         } else {
             panic!("expected ConfigLoadError::Validation variant");
         }
@@ -1024,17 +1178,23 @@ mod tests {
             redis_url: "redis://127.0.0.1:6379".to_string(),
             rpc_providers: String::new(),
             inbound_webhook_secret: String::new(),
+            token_version_redis_key: "auth:token_version".to_string(),
+            metrics_auth_token: None,
+            metrics_allowed_ips: String::new(),
             webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
             registry_seed_peers: String::new(),
             circuit_breaker_threshold: 3,
             circuit_breaker_cooldown_secs: 300,
+            auth_max_failed_attempts: 5,
+            auth_block_duration_secs: 900,
             health_check_interval_secs: 30,
             gossip_interval_secs: 30,
             simulation_timeout_secs: 30,
             max_total_retry_duration_secs: 300,
             simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
             job_timeout_secs: 300,
             max_concurrent_jobs: 10,
             event_worker_threads: 4,
@@ -1043,6 +1203,7 @@ mod tests {
             fee_analysis_enabled: true,
             emergency_verification_paused: false,
             disk_cache_path: String::new(),
+            disk_cache_compress: true,
             max_ledger_age: 100,
             ledger_cache_ttl_secs: 300,
             max_concurrent_simulations_per_key: 8,

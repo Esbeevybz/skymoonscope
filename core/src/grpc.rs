@@ -52,6 +52,7 @@ use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
+use crate::auth::validate_jwt_token;
 use crate::ws::{SimulationBus, SimulationEvent};
 
 // Include the tonic-generated code from the compiled proto.
@@ -140,6 +141,12 @@ impl EventStreamService for EventStreamServiceImpl {
         &self,
         request: Request<StreamContractEventsRequest>,
     ) -> Result<Response<Self::StreamContractEventsStream>, Status> {
+        // Authenticate the caller before doing any work (Issue #755).  A valid
+        // JWT bearer token must be supplied in the `authorization` metadata;
+        // unauthenticated callers are rejected with UNAUTHENTICATED and the
+        // stream is never established.
+        authenticate_request(&request)?;
+
         // Enforce the client limit before subscribing to the bus.
         // fetch_add is used rather than compare-and-swap so the counter
         // accurately reflects the peak even under races; the check below
@@ -247,6 +254,35 @@ impl EventStreamService for EventStreamServiceImpl {
 
         Ok(Response::new(Box::pin(guarded)))
     }
+}
+
+// ── Authentication helper (Issue #755) ────────────────────────────────────────
+
+/// Extract and validate the JWT bearer token from the request's
+/// `authorization` metadata.
+///
+/// Returns `UNAUTHENTICATED` when the metadata is missing, is not valid UTF-8,
+/// does not use the `Bearer` scheme, or the token fails validation.
+fn authenticate_request<T>(request: &Request<T>) -> Result<(), Status> {
+    let header = request
+        .metadata()
+        .get("authorization")
+        .ok_or_else(|| Status::unauthenticated("missing authorization metadata"))?;
+
+    let header = header
+        .to_str()
+        .map_err(|_| Status::unauthenticated("invalid authorization metadata"))?;
+
+    let token = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| Status::unauthenticated("missing bearer token"))?;
+
+    validate_jwt_token(token)
+        .map(|_| ())
+        .map_err(|_| Status::unauthenticated("invalid or expired bearer token"))
 }
 
 // ── Client-count guard stream ─────────────────────────────────────────────────

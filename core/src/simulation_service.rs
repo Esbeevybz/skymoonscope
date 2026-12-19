@@ -82,7 +82,6 @@ pub fn observe_simulation_latency_ms(latency_ms: f64) {
 pub fn gather_simulation_latency_metrics() -> Vec<prometheus::proto::MetricFamily> {
     simulation_latency_registry().gather()
 }
-=======
 
 /// Default ceiling on how many simulations a single API key may run at the
 /// same time. Operators can override it via `MAX_CONCURRENT_SIMULATIONS_PER_KEY`
@@ -263,6 +262,7 @@ pub struct SimulationService {
     zscore_threshold: f64,
     webhook_url: Option<String>,
     limiter: ConcurrencyLimiter,
+    worker_pool: Arc<SimulationWorkerPool>,
 }
 
 impl SimulationService {
@@ -307,6 +307,7 @@ impl SimulationService {
             zscore_threshold: DEFAULT_ZSCORE_THRESHOLD,
             webhook_url,
             limiter: ConcurrencyLimiter::new(max_concurrent_per_key),
+            worker_pool: Arc::new(SimulationWorkerPool::from_env()),
         };
         service.ensure_schema().await?;
         Ok(service)
@@ -316,6 +317,18 @@ impl SimulationService {
     pub fn with_concurrency_limit(mut self, max_concurrent_per_key: usize) -> Self {
         self.limiter = ConcurrencyLimiter::new(max_concurrent_per_key);
         self
+    }
+
+    /// Override the size of the fixed simulation worker pool on an existing
+    /// service (issue #748).
+    pub fn with_worker_pool_size(mut self, size: usize) -> Self {
+        self.worker_pool = Arc::new(SimulationWorkerPool::new(size));
+        self
+    }
+
+    /// The configured size of the simulation worker pool.
+    pub fn worker_pool_size(&self) -> usize {
+        self.worker_pool.size()
     }
 
     /// The configured per-API-key concurrency ceiling.
@@ -352,6 +365,66 @@ impl SimulationService {
         api_key: &str,
         metric: SimulationMetric,
     ) -> Result<AnalysisResult, AppError> {
+        let _permit = self.limiter.try_acquire(api_key)?;
+        self.dispatch_to_worker_pool(metric).await
+    }
+
+    /// Dispatch a simulation request to the fixed-size worker pool instead of
+    /// spawning an unbounded task per request (issue #748).
+    async fn dispatch_to_worker_pool(
+        &self,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let service = self.clone();
+        self.worker_pool
+            .spawn(async move { service.record_and_analyze(metric).await })
+            .await
+            .map_err(|err| match err {
+                TaskQueueError::Full => AppError::TooManyRequests(
+                    "Simulation worker pool is saturated; please retry later".to_string(),
+                ),
+                TaskQueueError::Closed => AppError::Internal(
+                    "Simulation worker pool has been shut down".to_string(),
+                ),
+            })?
+    }
+
+    /// Resolve the `source_account` for a simulation request.
+    ///
+    /// The authenticated account (derived from the JWT claims) is always
+    /// authoritative. If the caller supplied a `source_account` that does not
+    /// match the authenticated account, the request is rejected with
+    /// [`AppError::Forbidden`] (HTTP `403`) so a user cannot impersonate
+    /// another account in profiling results or leak their fee history.
+    pub fn resolve_source_account(
+        authenticated_account: &str,
+        requested_source_account: Option<&str>,
+    ) -> Result<String, AppError> {
+        if let Some(requested) = requested_source_account {
+            if requested != authenticated_account {
+                return Err(AppError::Forbidden(
+                    "source_account does not match the authenticated account".into(),
+                ));
+            }
+        }
+        Ok(authenticated_account.to_string())
+    }
+
+    /// Record and analyze a metric on behalf of an authenticated account.
+    ///
+    /// The `source_account` is derived from the authenticated account (JWT
+    /// claims), never from the request body. A caller-supplied
+    /// `requested_source_account` that mismatches the authenticated account is
+    /// rejected with [`AppError::Forbidden`] (HTTP `403`).
+    pub async fn record_and_analyze_for_account(
+        &self,
+        api_key: &str,
+        authenticated_account: &str,
+        requested_source_account: Option<&str>,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let _source_account =
+            Self::resolve_source_account(authenticated_account, requested_source_account)?;
         let _permit = self.limiter.try_acquire(api_key)?;
         self.record_and_analyze(metric).await
     }
@@ -984,6 +1057,93 @@ mod tests {
 
         drop(held);
         assert_eq!(service.in_flight_simulations("key-a"), 0);
+    }
+
+    // ── Fixed-size worker pool (issue #748) ──────────────────────────────
+
+    #[tokio::test]
+    async fn worker_pool_size_is_configurable() {
+        let db_path = TempDbPath::new("worker_pool_size_configurable");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service")
+            .with_worker_pool_size(2);
+
+        assert_eq!(service.worker_pool_size(), 2);
+
+        let result = service
+            .record_and_analyze_for_key("key-a", metric("token", "mint", "hash-a", 1, 1, 1))
+            .await
+            .expect("simulation should run through the pool");
+        assert!(!result.has_historical_baseline);
+    }
+
+    #[tokio::test]
+    async fn worker_pool_bounds_concurrent_execution() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = SimulationWorkerPool::new(2);
+        assert_eq!(pool.size(), 2);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let pool = &pool;
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(async move {
+                pool.spawn(async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+            });
+        }
+
+        for handle in handles {
+            // A saturated queue may reject some submissions; that is expected
+            // and still proves the pool is bounded.
+            let _ = handle.await;
+        }
+
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "pool must never run more than its configured size concurrently"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_pool_reports_full_queue() {
+        let pool = SimulationWorkerPool::new(1);
+
+        // Occupy the single worker with a long-running job.
+        let blocker = pool.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        let blocker = tokio::spawn(blocker);
+
+        // Fill the bounded queue.
+        let mut saw_full = false;
+        for _ in 0..16 {
+            match pool
+                .spawn(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await })
+                .await
+            {
+                Ok(()) => {}
+                Err(TaskQueueError::Full) => {
+                    saw_full = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected pool error: {other:?}"),
+            }
+        }
+
+        let _ = blocker.await;
+        assert!(saw_full, "saturated pool should report TaskQueueError::Full");
     }
 }
 

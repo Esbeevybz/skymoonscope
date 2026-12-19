@@ -73,6 +73,9 @@ pub enum SimulationError {
 
     #[error("Consensus mismatch: {0}")]
     ConsensusMismatch(String),
+
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
 }
 
 impl SimulationError {
@@ -1379,9 +1382,11 @@ impl SimulationEngine {
         if let (Some(header), Some(value)) = (auth_header.as_deref(), auth_value.as_deref()) {
             req_builder = req_builder.header(header, value);
         }
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response = req_builder.send().await?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response.headers())
+            .await;
         let response: GetLedgerEntriesResponse = response
             .json()
             .await
@@ -1445,9 +1450,11 @@ impl SimulationEngine {
             },
         };
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response2 = self.client.post(&url).json(&req2).send().await?;
-        self.rpc_throttle.observe(response2.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response2.headers())
+            .await;
         let response2: GetLedgerEntriesResponse = response2
             .json()
             .await
@@ -1529,9 +1536,11 @@ impl SimulationEngine {
         if let (Some(header), Some(value)) = (auth_header.as_deref(), auth_value.as_deref()) {
             req_builder = req_builder.header(header, value);
         }
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("simulateTransaction").await;
         let response = req_builder.send().await?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("simulateTransaction", response.headers())
+            .await;
         let response: SimulateTransactionResponse = response
             .json()
             .await
@@ -2423,7 +2432,7 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("simulateTransaction").await;
         let response = tokio::time::timeout(self.request_timeout, req_builder.send())
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
@@ -2436,7 +2445,9 @@ impl SimulationEngine {
                     SimulationError::RpcRequestFailed(format!("Network error: {}", e))
                 }
             })?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("simulateTransaction", response.headers())
+            .await;
 
         if !response.status().is_success() {
             return Err(SimulationError::RpcRequestFailed(format!(
@@ -2684,12 +2695,14 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
 
-        self.rpc_throttle.wait().await;
+        self.rpc_throttle.wait("getLedgerEntries").await;
         let response = tokio::time::timeout(self.request_timeout, req_builder.send())
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
             .map_err(|e| SimulationError::RpcRequestFailed(format!("Network error: {}", e)))?;
-        self.rpc_throttle.observe(response.headers()).await;
+        self.rpc_throttle
+            .observe("getLedgerEntries", response.headers())
+            .await;
 
         if !response.status().is_success() {
             return Err(SimulationError::RpcRequestFailed(format!(
@@ -5152,5 +5165,27 @@ fn parse_trailing_number(s: &str) -> Option<u64> {
         .take_while(|c| c.is_ascii_digit())
         .collect();
     digits.parse().ok()
+}
+
+/// Resolve the effective `source_account` for a simulation request.
+///
+/// The authenticated user's account (derived from JWT claims) is authoritative.
+/// If the caller also supplied a `source_account` in the request body, it must
+/// match the authenticated account exactly; otherwise a `Forbidden` error is
+/// returned so callers cannot impersonate another user or leak their fee
+/// history. The claim-derived account is always returned for use in simulation
+/// and profiling results.
+pub fn resolve_source_account(
+    authenticated_account: &str,
+    requested_source_account: Option<&str>,
+) -> Result<String, SimulationError> {
+    if let Some(requested) = requested_source_account {
+        if requested != authenticated_account {
+            return Err(SimulationError::Forbidden(
+                "source_account does not match the authenticated account".to_string(),
+            ));
+        }
+    }
+    Ok(authenticated_account.to_string())
 }
 

@@ -1,11 +1,15 @@
 # Frontend Security Analysis Implementation
 
+> **How to tell if you are affected:** Each entry below lists the release that shipped the fix in its **Fixed in version** field. Compare your build version against that value — if your build is older than the listed version, you are affected and should upgrade. Entries are ordered newest-first.
+
 ## Summary
 Enhanced the CI/CD pipeline with comprehensive security scanning for JavaScript vulnerabilities. The frontend CI now includes dependency vulnerability audits and static code analysis for OWASP Top 10 security risks.
 
 ## Changes Made
 
 ### 1. Updated CI Pipeline (`.github/workflows/ci.yml`)
+
+**Fixed in version:** v1.0.0
 Added three new security steps to the `frontend` job:
 
 ```yaml
@@ -35,6 +39,9 @@ Added three new security steps to the `frontend` job:
 5. **SARIF upload** (GitHub Code Scanning) ← NEW
 
 ### 2. Added npm Audit Scripts (`web/package.json`)
+
+**Fixed in version:** v1.0.0
+
 New convenience scripts for local security testing:
 
 ```json
@@ -52,12 +59,18 @@ npm run security:check        # Equivalent to audit
 ```
 
 ### 3. Semgrep Configuration (`.semgrep.yml`)
+
+**Fixed in version:** v1.0.0
+
 Project-level configuration for security pattern detection covering:
 - OWASP Top 10 vulnerabilities
 - JavaScript-specific security issues
 - Input validation, XSS prevention, credential exposure, etc.
 
 ### 4. Security Documentation (`docs/SECURITY_ANALYSIS.md`)
+
+**Fixed in version:** v1.0.0
+
 Comprehensive guide including:
 - Tool descriptions and local usage
 - CI/CD integration details
@@ -68,6 +81,9 @@ Comprehensive guide including:
 ## Security Coverage
 
 ### npm audit
+
+**Fixed in version:** v1.0.0
+
 - ✅ Detects known CVEs in dependencies
 - ✅ Identifies transitive dependency vulnerabilities
 - ✅ Provides remediation guidance
@@ -75,6 +91,9 @@ Comprehensive guide including:
 - ✅ Suggests version upgrades
 
 ### Semgrep (OWASP + JavaScript)
+
+**Fixed in version:** v1.0.0
+
 Detects 10 categories of vulnerabilities:
 1. **Broken Access Control** - Missing auth, permission bypasses
 2. **Cryptographic Failures** - Hardcoded secrets, weak crypto
@@ -90,11 +109,17 @@ Detects 10 categories of vulnerabilities:
 ## GitHub Integration
 
 ### Code Scanning
+
+**Fixed in version:** v1.0.0
+
 - SARIF reports uploaded to GitHub automatically
 - Security alerts visible in PRs and branch protection
 - Remediation guidance provided inline
 
 ### Branch Protection
+
+**Fixed in version:** v1.0.0
+
 Can be configured to require security checks passing before merge:
 ```yaml
 # In repository settings → Branch protection rules
@@ -105,6 +130,9 @@ Can be configured to require security checks passing before merge:
 ## Local Development
 
 ### Pre-commit Security Check
+
+**Fixed in version:** v1.0.0
+
 Developers can run locally before pushing:
 ```bash
 cd web
@@ -115,6 +143,9 @@ npm test
 ```
 
 ### Fixing Vulnerabilities
+
+**Fixed in version:** v1.0.0
+
 1. **Automatic fixes:**
    ```bash
    npm audit fix
@@ -127,6 +158,8 @@ npm test
 
 ## Verification
 
+**Fixed in version:** v1.0.0
+
 ✅ CI pipeline updated with 3 new security steps
 ✅ npm audit configured to fail on high-severity vulnerabilities
 ✅ Semgrep integrated with OWASP + JavaScript rulesets
@@ -135,6 +168,8 @@ npm test
 ✅ Comprehensive security documentation created
 
 ## Next Steps (Optional)
+
+**Fixed in version:** v1.0.0
 
 1. **Enable branch protection:**
    - Require "Frontend Check" to pass
@@ -155,3 +190,22 @@ npm test
 ---
 
 **Note:** High-severity vulnerabilities will now block the CI pipeline. Ensure dependencies are up-to-date before merging security-impacting changes.
+
+## Version History
+
+| Entry | Fixed in version |
+| --- | --- |
+| 1. Updated CI Pipeline | v1.0.0 |
+| 2. Added npm Audit Scripts | v1.0.0 |
+| 3. Semgrep Configuration | v1.0.0 |
+| 4. Security Documentation | v1.0.0 |
+| Security Coverage: npm audit | v1.0.0 |
+| Security Coverage: Semgrep (OWASP + JavaScript) | v1.0.0 |
+| GitHub Integration: Code Scanning | v1.0.0 |
+| GitHub Integration: Branch Protection | v1.0.0 |
+| Local Development: Pre-commit Security Check | v1.0.0 |
+| Local Development: Fixing Vulnerabilities | v1.0.0 |
+| Verification | v1.0.0 |
+| Next Steps (Optional) | v1.0.0 |
+
+*All entries above were shipped together in v1.0.0 and are listed newest-first.*

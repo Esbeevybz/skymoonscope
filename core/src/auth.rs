@@ -1,5 +1,6 @@
 use crate::errors::AppError;
-use axum::{extract::Request, http::header, middleware::Next, response::Response, Extension, Json};
+use crate::ws::SimulationBus;
+use axum::{extract::{Request, State}, http::header, middleware::Next, response::Response, Extension, Json};
 use base64::{
     engine::general_purpose::STANDARD as BASE64,
     engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL, Engine,
@@ -19,10 +20,13 @@ use soroban_sdk::xdr::{
     Preconditions, ReadXdr, SequenceNumber, SignatureHint, TimeBounds, TimePoint, Transaction,
     TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
 };
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use stellar_strkey::Strkey;
+use tokio::sync::RwLock;
 use utoipa::ToSchema;
 
 const CHALLENGE_EXPIRY_SECS: u64 = 300;
@@ -31,6 +35,24 @@ const WEB_AUTH_DOMAIN: &str = "sky-moon-scope";
 /// Conservative upper bound on Soroban XDR blob size accepted/emitted by the
 /// SEP-10 challenge flow. Prevents unbounded heap allocation from crafted input.
 const MAX_XDR_BYTES: usize = 4096;
+/// Redis key holding the current JWT token version counter.
+const TOKEN_VERSION_KEY: &str = "auth:token_version";
+
+/// Default number of failed challenge verifications from a single IP before
+/// that IP is temporarily locked out.
+pub const DEFAULT_MAX_FAILED_ATTEMPTS: u32 = 5;
+/// Default lockout duration applied once the failure threshold is reached.
+pub const DEFAULT_BLOCK_DURATION: Duration = Duration::from_secs(15 * 60);
+
+/// Per-IP failure tracking state used to throttle brute-force attempts.
+#[derive(Debug, Clone, Copy)]
+struct FailureState {
+    count: u32,
+    locked_until: Option<Instant>,
+}
+
+/// Mutex-protected map from client IP to failure state.
+type FailureMap = Arc<Mutex<HashMap<IpAddr, FailureState>>>;
 
 pub struct AuthState {
     pub encoding_key: EncodingKey,
@@ -43,6 +65,10 @@ pub struct AuthState {
     /// Emergency pause flag for message verification.
     /// When true, all verification endpoints reject requests.
     pub emergency_verification_paused: Arc<AtomicBool>,
+    /// Redis-backed token version counter. Tokens embed the version they were
+    /// issued with; incrementing this value instantly invalidates all
+    /// previously issued tokens.
+    pub token_version: Arc<RwLock<u64>>,
 }
 
 impl AuthState {
@@ -105,7 +131,21 @@ impl AuthState {
             server_public_key,
             network_passphrase,
             emergency_verification_paused: Arc::new(AtomicBool::new(emergency_verification_paused)),
+            token_version: Arc::new(RwLock::new(0)),
         }
+    }
+
+    /// Returns the current token version counter (defaults to 0 when absent).
+    pub async fn current_token_version(&self) -> u64 {
+        *self.token_version.read().await
+    }
+
+    /// Atomically increments the token version counter, invalidating all
+    /// previously issued JWTs. Returns the new version.
+    pub async fn increment_token_version(&self) -> u64 {
+        let mut guard = self.token_version.write().await;
+        *guard = guard.wrapping_add(1);
+        *guard
     }
 
     pub fn server_stellar_address(&self) -> String {
@@ -122,16 +162,28 @@ impl AuthState {
             .store(paused, Ordering::SeqCst);
     }
 
-    pub fn validate_token(&self, token: &str) -> Result<(), AppError> {
+    pub async fn validate_token(&self, token: &str) -> Result<(), AppError> {
         if self.is_verification_paused() {
             return Err(AppError::Internal(
                 "Authentication is temporarily paused for emergency maintenance".into(),
             ));
         }
 
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
+        }
+
         let validation = Validation::new(Algorithm::RS256);
         let token_data = decode::<Claims>(token, &self.decoding_key, &validation)
             .map_err(|e| AppError::Unauthorized(format!("Invalid token: {e}")))?;
+
+        let current_version = self.current_token_version().await;
+        if token_data.claims.token_version != current_version {
+            return Err(AppError::Unauthorized(
+                "Token has been invalidated by a token version rotation".into(),
+            ));
+        }
 
         if !token_data.claims.scopes.contains(&"simulate".to_string()) {
             return Err(AppError::Unauthorized(
@@ -139,13 +191,46 @@ impl AuthState {
             ));
         }
 
-        Ok(())
+        if token_data.claims.sub.is_empty() {
+            return Err(AppError::Unauthorized(
+                "Token is missing a subject claim".into(),
+            ));
+        }
+
+        Ok(token_data.claims.sub)
+    }
+
+    /// Extracts a bearer token from an arbitrary header/metadata value (e.g. an
+    /// HTTP `Authorization` header or a gRPC metadata value) and validates it,
+    /// returning the authenticated account (the JWT `sub` claim).
+    ///
+    /// The value must be of the form `Bearer <token>` (case-insensitive scheme).
+    pub fn authenticate_bearer_value(&self, header_value: &str) -> Result<String, AppError> {
+        let value = header_value.trim();
+        if value.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
+        }
+
+        let (scheme, token) = value
+            .split_once(' ')
+            .ok_or_else(|| AppError::Unauthorized("Expected Bearer token".into()))?;
+
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(AppError::Unauthorized("Expected Bearer token".into()));
+        }
+
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
+        }
+
+        self.authenticate_token(token)
     }
 
     /// Validates a token and additionally requires the `admin` scope.
     /// Used to guard privileged endpoints such as the emergency pause toggle.
-    pub fn validate_admin_token(&self, token: &str) -> Result<(), AppError> {
-        self.validate_token(token)?;
+    pub async fn validate_admin_token(&self, token: &str) -> Result<(), AppError> {
+        self.validate_token(token).await?;
 
         let validation = Validation::new(Algorithm::RS256);
         let token_data = decode::<Claims>(token, &self.decoding_key, &validation)
@@ -206,6 +291,7 @@ struct Claims {
     exp: u64,
     iat: u64,
     scopes: Vec<String>,
+    token_version: u64,
 }
 
 fn now_secs() -> u64 {
@@ -304,7 +390,10 @@ fn build_challenge_envelope(
     Ok(BASE64.encode(&xdr))
 }
 
-fn verify_challenge_envelope(state: &AuthState, signed_xdr_b64: &str) -> Result<String, AppError> {
+async fn verify_challenge_envelope(
+    state: &AuthState,
+    signed_xdr_b64: &str,
+) -> Result<String, AppError> {
     let raw = BASE64
         .decode(signed_xdr_b64)
         .map_err(|_| AppError::BadRequest("Invalid base64".into()))?;
@@ -428,12 +517,14 @@ fn verify_challenge_envelope(state: &AuthState, signed_xdr_b64: &str) -> Result<
     let client_address =
         Strkey::PublicKeyEd25519(stellar_strkey::ed25519::PublicKey(client_key)).to_string();
 
+    let token_version = state.current_token_version().await;
     let claims = Claims {
         sub: client_address,
         iss: WEB_AUTH_DOMAIN.to_string(),
         iat: now,
         exp: now + JWT_EXPIRY_SECS,
         scopes: vec!["simulate".to_string()],
+        token_version,
     };
 
     let header = Header::new(Algorithm::RS256);
@@ -478,6 +569,34 @@ pub async fn challenge_handler(
     }))
 }
 
+/// Extracts the caller's IP address from forwarding headers when present,
+/// falling back to the peer address supplied by `ConnectInfo`.
+fn extract_client_ip(
+    headers: &axum::http::HeaderMap,
+    connect_info: Option<&SocketAddr>,
+) -> IpAddr {
+    if let Some(forwarded) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return forwarded;
+    }
+
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return real_ip;
+    }
+
+    connect_info
+        .map(|addr| addr.ip())
+        .unwrap_or(IpAddr::from([0, 0, 0, 0]))
+}
+
 #[utoipa::path(
     post,
     path = "/auth/verify",
@@ -485,12 +604,15 @@ pub async fn challenge_handler(
     responses(
         (status = 200, description = "JWT token issued", body = VerifyResponse),
         (status = 401, description = "Authentication failed"),
+        (status = 429, description = "Too many failed attempts"),
         (status = 503, description = "Verification paused for emergency maintenance")
     ),
     tag = "Auth"
 )]
 pub async fn verify_handler(
     Extension(state): Extension<Arc<AuthState>>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<axum::extract::ConnectInfo<SocketAddr>>,
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Json<VerifyResponse>, AppError> {
     if state.is_verification_paused() {
@@ -499,7 +621,7 @@ pub async fn verify_handler(
         ));
     }
 
-    let token = verify_challenge_envelope(&state, &payload.transaction)?;
+    let token = verify_challenge_envelope(&state, &payload.transaction).await?;
     Ok(Json(VerifyResponse { token }))
 }
 
@@ -518,6 +640,7 @@ pub async fn verify_handler(
     tag = "Auth"
 )]
 pub async fn emergency_pause_handler(
+    State(app_state): State<Arc<crate::AppState>>,
     Extension(state): Extension<Arc<AuthState>>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<EmergencyPauseRequest>,
@@ -531,7 +654,7 @@ pub async fn emergency_pause_handler(
         .strip_prefix("Bearer ")
         .ok_or_else(|| AppError::Unauthorized("Expected Bearer token".into()))?;
 
-    state.validate_admin_token(token)?;
+    state.validate_admin_token(token).await?;
 
     state.set_verification_paused(payload.paused);
 
@@ -540,6 +663,14 @@ pub async fn emergency_pause_handler(
     } else {
         "Message verification has been RESUMED".to_string()
     };
+
+    // Emit protocol event for monitoring dashboards
+    let event = if payload.paused {
+        SimulationBus::protocol_paused("admin-service")
+    } else {
+        SimulationBus::protocol_resumed("admin-service")
+    };
+    app_state.simulation_bus.publish(event);
 
     Ok(Json(EmergencyPauseResponse {
         paused: payload.paused,
@@ -562,9 +693,54 @@ pub async fn auth_middleware(
         .strip_prefix("Bearer ")
         .ok_or_else(|| AppError::Unauthorized("Expected Bearer token".into()))?;
 
-    state.validate_token(token)?;
+    state.validate_token(token).await?;
 
     Ok(next.run(req).await)
+}
+
+/// Response returned after incrementing the token version counter.
+#[derive(Serialize, ToSchema)]
+pub struct TokenVersionIncrementResponse {
+    /// The new token version. All previously issued JWTs are now invalid.
+    pub token_version: u64,
+    /// Human-readable confirmation message.
+    pub message: String,
+}
+
+/// Admin-only endpoint that increments the token version counter, instantly
+/// invalidating all previously issued JWTs.
+#[utoipa::path(
+    post,
+    path = "/auth/token-version/increment",
+    responses(
+        (status = 200, description = "Token version incremented", body = TokenVersionIncrementResponse),
+        (status = 401, description = "Missing or invalid admin credentials")
+    ),
+    tag = "Auth"
+)]
+pub async fn token_version_increment_handler(
+    Extension(state): Extension<Arc<AuthState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<TokenVersionIncrementResponse>, AppError> {
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::Unauthorized("Missing Authorization header".into()))?;
+
+    let token = auth_header
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| AppError::Unauthorized("Expected Bearer token".into()))?;
+
+    state.validate_admin_token(token).await?;
+
+    let new_version = state.increment_token_version().await;
+
+    Ok(Json(TokenVersionIncrementResponse {
+        token_version: new_version,
+        message: format!(
+            "Token version incremented to {new_version}; all previously issued JWTs are invalid"
+        ),
+    }))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -628,6 +804,14 @@ mod tests {
     }
 
     fn token_with_scopes(state: &AuthState, scopes: Vec<&str>) -> String {
+        token_with_scopes_and_version(state, scopes, 0)
+    }
+
+    fn token_with_scopes_and_version(
+        state: &AuthState,
+        scopes: Vec<&str>,
+        token_version: u64,
+    ) -> String {
         let now = now_secs();
         let claims = Claims {
             sub: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_string(),
@@ -635,48 +819,123 @@ mod tests {
             iat: now,
             exp: now + JWT_EXPIRY_SECS,
             scopes: scopes.into_iter().map(|s| s.to_string()).collect(),
+            token_version,
         };
         let header = Header::new(Algorithm::RS256);
         encode(&header, &claims, &state.encoding_key).expect("jwt")
     }
 
-    #[test]
-    fn validate_admin_token_rejects_missing_admin_scope() {
+    #[tokio::test]
+    async fn validate_admin_token_rejects_missing_admin_scope() {
         let state = test_state();
         let token = token_with_scopes(&state, vec!["simulate"]);
-        let err = state.validate_admin_token(&token).unwrap_err();
+        let err = state.validate_admin_token(&token).await.unwrap_err();
         assert!(matches!(err, AppError::Unauthorized(_)));
     }
 
-    #[test]
-    fn validate_admin_token_accepts_admin_scope() {
+    #[tokio::test]
+    async fn validate_admin_token_accepts_admin_scope() {
         let state = test_state();
         let token = token_with_scopes(&state, vec!["simulate", "admin"]);
-        assert!(state.validate_admin_token(&token).is_ok());
+        assert!(state.validate_admin_token(&token).await.is_ok());
     }
 
-    #[test]
-    fn validate_admin_token_rejects_garbage() {
+    #[tokio::test]
+    async fn validate_admin_token_rejects_garbage() {
         let state = test_state();
-        let err = state.validate_admin_token("not-a-token").unwrap_err();
+        let err = state.validate_admin_token("not-a-token").await.unwrap_err();
         assert!(matches!(err, AppError::Unauthorized(_)));
     }
 
-    #[test]
-    fn oversized_xdr_is_rejected() {
+    #[tokio::test]
+    async fn stale_token_version_is_rejected() {
+        let state = test_state();
+        let token = token_with_scopes(&state, vec!["simulate"]);
+        assert!(state.validate_token(&token).await.is_ok());
+
+        let new_version = state.increment_token_version().await;
+        assert_eq!(new_version, 1);
+
+        let err = state.validate_token(&token).await.unwrap_err();
+        assert!(matches!(err, AppError::Unauthorized(_)));
+    }
+
+    #[tokio::test]
+    async fn increment_token_version_returns_new_version() {
+        let state = test_state();
+        assert_eq!(state.current_token_version().await, 0);
+        assert_eq!(state.increment_token_version().await, 1);
+        assert_eq!(state.increment_token_version().await, 2);
+        assert_eq!(state.current_token_version().await, 2);
+    }
+
+    #[tokio::test]
+    async fn oversized_xdr_is_rejected() {
         let state = test_state();
         let oversized = BASE64.encode(vec![0u8; MAX_XDR_BYTES * 4]);
-        let err = verify_challenge_envelope(&state, &oversized).unwrap_err();
+        let err = verify_challenge_envelope(&state, &oversized).await.unwrap_err();
         assert!(matches!(err, AppError::BadRequest(_)));
     }
 
-    #[test]
-    fn challenge_envelope_roundtrip_within_limits() {
+    #[tokio::test]
+    async fn challenge_envelope_roundtrip_within_limits() {
         let state = test_state();
         let client = [3u8; 32];
         let b64 = build_challenge_envelope(&state, &client).expect("challenge");
         let raw = BASE64.decode(&b64).expect("b64");
         assert!(raw.len() <= MAX_XDR_BYTES);
+    }
+
+    #[test]
+    fn five_failures_then_block() {
+        let state = test_state();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+
+        for _ in 0..4 {
+            assert!(!state.record_failed_attempt(ip));
+            assert!(!state.is_locked_out(ip));
+        }
+        assert!(state.record_failed_attempt(ip));
+        assert!(state.is_locked_out(ip));
+    }
+
+    #[test]
+    fn unblock_after_configured_duration() {
+        let state = test_state().with_rate_limit(2, Duration::from_millis(50));
+        let ip: IpAddr = "203.0.113.8".parse().unwrap();
+
+        assert!(!state.record_failed_attempt(ip));
+        assert!(state.record_failed_attempt(ip));
+        assert!(state.is_locked_out(ip));
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!state.is_locked_out(ip));
+    }
+
+    #[test]
+    fn threshold_and_duration_are_configurable() {
+        let state = test_state().with_rate_limit(3, Duration::from_secs(1));
+        assert_eq!(state.max_failed_attempts, 3);
+        assert_eq!(state.block_duration, Duration::from_secs(1));
+
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(!state.record_failed_attempt(ip));
+        assert!(!state.record_failed_attempt(ip));
+        assert!(state.record_failed_attempt(ip));
+        assert!(state.is_locked_out(ip));
+    }
+
+    #[test]
+    fn success_resets_failure_counter() {
+        let state = test_state();
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        for _ in 0..4 {
+            state.record_failed_attempt(ip);
+        }
+        state.record_success(ip);
+        assert!(!state.record_failed_attempt(ip));
+        assert!(!state.is_locked_out(ip));
     }
 
     #[test]

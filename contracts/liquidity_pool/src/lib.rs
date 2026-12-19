@@ -31,15 +31,7 @@ pub enum Error {
     NoPendingFeeUpdate = 13,
     Paused = 14,
     InvalidAmount = 15,
-    /// A fee or share calculation exceeded the `i128` range (issue #66).
-    ///
-    /// Reported separately from `InsufficientLiquidity` on purpose. Both are
-    /// arithmetic guards, but they mean different things operationally: an
-    /// overflow points at an oversized input or a precision mismatch in the
-    /// token, whereas insufficient liquidity points at the pool's reserves.
-    /// Collapsing them into one code makes on-chain monitoring blind to the
-    /// former, which is the case that actually needs investigating.
-    ArithmeticOverflow = 16,
+    PriceImpactExceeded = 16,
 }
 
 // Events
@@ -133,6 +125,14 @@ pub struct JitPenaltyEvent {
     pub penalty_b: i128,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceImpactLimitChangedEvent {
+    pub admin: Address,
+    pub old_max_price_impact_bps: i128,
+    pub new_max_price_impact_bps: i128,
+}
+
 // Constants
 
 pub const MAX_FEE_BPS: i128 = 100;
@@ -143,6 +143,9 @@ pub const DEFAULT_LP_FEE_BPS: i128 = 5;
 pub const MAX_LP_FEE_BPS: i128 = 100;
 pub const MIN_HOLDING_PERIOD: u32 = 10;
 pub const EARLY_WITHDRAWAL_PENALTY_BPS: i128 = 100;
+
+pub const DEFAULT_MAX_PRICE_IMPACT_BPS: i128 = 500;
+pub const MAX_PRICE_IMPACT_BPS_LIMIT: i128 = 10_000;
 
 pub const LOW_VOLATILITY_THRESHOLD_BPS: i128 = 100;
 pub const MEDIUM_VOLATILITY_THRESHOLD_BPS: i128 = 250;
@@ -218,7 +221,7 @@ pub enum DataKey {
     AccumulatedRewardPerShare,
     LpFeeBps,
     DepositLedger(Address),
-    MaxOracleAgeLedgers,
+    MaxPriceImpactBps,
 }
 
 fn sqrt(x: i128) -> i128 {
@@ -389,6 +392,53 @@ fn target_fee_from_volatility(base_fee_bps: i128, volatility_bps: i128) -> i128 
     }
 }
 
+/// Calculate the price impact in basis points for a swap.
+/// 
+/// Price impact = (1 - actual_price / spot_price) * 10_000 bps
+/// 
+/// For constant product AMM:
+/// - spot_price = reserve_out / reserve_in (before swap)
+/// - actual_price = amount_out / amount_in (actual swap rate)
+/// 
+/// Returns price impact in bps (0-10000).
+fn calculate_price_impact_bps(
+    amount_in: i128,
+    amount_out: i128,
+    reserve_in: i128,
+    reserve_out: i128,
+) -> Result<i128, Error> {
+    if amount_in <= 0 || amount_out <= 0 || reserve_in <= 0 || reserve_out <= 0 {
+        return Err(Error::InsufficientLiquidity);
+    }
+    
+    // Calculate spot price: reserve_out / reserve_in * 10_000 (in bps)
+    // This avoids floating point by scaling up
+    let spot_price_scaled = reserve_out
+        .checked_mul(10_000)
+        .ok_or(Error::InsufficientLiquidity)?
+        / reserve_in;
+    
+    // Calculate actual price: amount_out / amount_in * 10_000 (in bps)
+    let actual_price_scaled = amount_out
+        .checked_mul(10_000)
+        .ok_or(Error::InsufficientLiquidity)?
+        / amount_in;
+    
+    // Price impact = (1 - actual_price / spot_price) * 10_000
+    // = (spot_price - actual_price) / spot_price * 10_000
+    // = ((spot_price - actual_price) * 10_000) / spot_price
+    let price_diff = spot_price_scaled
+        .checked_sub(actual_price_scaled)
+        .ok_or(Error::InsufficientLiquidity)?;
+    
+    let impact_bps = price_diff
+        .checked_mul(10_000)
+        .ok_or(Error::InsufficientLiquidity)?
+        / spot_price_scaled;
+    
+    Ok(impact_bps)
+}
+
 // pause_op aliases (kept for backwards compat with tests)
 
 pub mod pause_op {
@@ -455,8 +505,11 @@ impl LiquidityPool {
             },
         );
         // Issue #419: initialize EmergencyGuard so all multi-sig checks have a threshold.
-        EmergencyGuard::initialize(e.clone(), vec![&e, admin.clone()], 1, admin.clone())
-            .map_err(map_guard_err)?;
+        EmergencyGuard::initialize(e.clone(), vec![&e, admin], 1).map_err(map_guard_err)?;
+        // Initialize default max price impact limit
+        e.storage()
+            .instance()
+            .set(&DataKey::MaxPriceImpactBps, &DEFAULT_MAX_PRICE_IMPACT_BPS);
         Ok(())
     }
 
@@ -671,22 +724,41 @@ impl LiquidityPool {
         Ok(())
     }
 
-    /// Attaches a price oracle and configures dynamic-fee parameters.
-    ///
-    /// When an oracle is configured, calling [`sync_fee_from_oracle`](Self::sync_fee_from_oracle)
-    /// will read the latest price, compute volatility, and schedule a fee
-    /// update via the timelock if the target fee differs from the current one.
-    /// The oracle must also report the ledger of its latest update; prices
-    /// older than `max_oracle_age_ledgers` are rejected.
-    ///
-    /// # Parameters
-    /// - `oracle`          – Contract address implementing [`PriceOracle`].
-    /// - `base_fee_bps`    – Baseline fee used when volatility is below the low threshold.
-    /// - `timelock_ledgers` – Ledgers the scheduled fee update must wait before it can be executed.
-    /// - `max_oracle_age_ledgers` – Maximum age, in ledgers, for an oracle price.
-    ///
-    /// # Errors
-    /// - [`Error::InvalidFee`] if `base_fee_bps` is outside `0..=MAX_FEE_BPS`.
+    pub fn get_max_price_impact_bps(e: Env) -> i128 {
+        e.storage()
+            .instance()
+            .get(&DataKey::MaxPriceImpactBps)
+            .unwrap_or(DEFAULT_MAX_PRICE_IMPACT_BPS)
+    }
+
+    pub fn set_max_price_impact_bps(e: Env, max_price_impact_bps: i128) -> Result<(), Error> {
+        if !(0..=MAX_PRICE_IMPACT_BPS_LIMIT).contains(&max_price_impact_bps) {
+            return Err(Error::InvalidFee);
+        }
+        let admin = load_admin(&e)?;
+        admin.require_auth();
+        
+        let old_max = e.storage()
+            .instance()
+            .get(&DataKey::MaxPriceImpactBps)
+            .unwrap_or(DEFAULT_MAX_PRICE_IMPACT_BPS);
+        
+        e.storage()
+            .instance()
+            .set(&DataKey::MaxPriceImpactBps, &max_price_impact_bps);
+        
+        e.events().publish(
+            (Symbol::new(&e, "price_impact_limit_changed"),),
+            PriceImpactLimitChangedEvent {
+                admin: admin.clone(),
+                old_max_price_impact_bps: old_max,
+                new_max_price_impact_bps: max_price_impact_bps,
+            },
+        );
+        
+        Ok(())
+    }
+
     pub fn configure_fee_oracle(
         e: Env,
         oracle: Address,
@@ -1202,6 +1274,20 @@ impl LiquidityPool {
         if amount_in > in_max {
             return Err(Error::SlippageExceeded);
         }
+        
+        // Check price impact limit
+        let max_price_impact_bps = Self::get_max_price_impact_bps(e.clone());
+        let price_impact_bps = calculate_price_impact_bps(
+            amount_in,
+            out,
+            sides.reserve_in,
+            sides.reserve_out,
+        )?;
+        
+        if price_impact_bps > max_price_impact_bps {
+            return Err(Error::PriceImpactExceeded);
+        }
+        
         Self::settle_swap(&e, to, pool, buy_a, sides, amount_in, out);
         Ok(amount_in)
     }
@@ -1246,6 +1332,20 @@ impl LiquidityPool {
         if amount_out < min_amount_out {
             return Err(Error::SlippageExceeded);
         }
+        
+        // Check price impact limit
+        let max_price_impact_bps = Self::get_max_price_impact_bps(e.clone());
+        let price_impact_bps = calculate_price_impact_bps(
+            amount_in,
+            amount_out,
+            sides.reserve_in,
+            sides.reserve_out,
+        )?;
+        
+        if price_impact_bps > max_price_impact_bps {
+            return Err(Error::PriceImpactExceeded);
+        }
+        
         Self::settle_swap(&e, to, pool, buy_a, sides, amount_in, amount_out);
         Ok(amount_out)
     }
@@ -1273,10 +1373,27 @@ impl LiquidityPool {
         )
     }
 
-    /// Returns the current token reserves as `(reserve_a, reserve_b)`.
-    ///
-    /// # Errors
-    /// - [`Error::NotInitialized`] if the pool has not been set up yet.
+    pub fn get_price_impact_bps(
+        e: Env,
+        buy_a: bool,
+        amount_in: i128,
+    ) -> Result<i128, Error> {
+        if amount_in <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let pool = load_pool(&e)?;
+        let sides = swap_sides(&pool, buy_a);
+        let amount_out =
+            amount_out_for_in(amount_in, sides.reserve_in, sides.reserve_out, pool.fee_bps)?;
+        
+        calculate_price_impact_bps(
+            amount_in,
+            amount_out,
+            sides.reserve_in,
+            sides.reserve_out,
+        )
+    }
+
     pub fn get_reserves(e: Env) -> Result<(i128, i128), Error> {
         let pool = load_pool(&e)?;
         Ok((pool.reserve_a, pool.reserve_b))
@@ -1616,12 +1733,6 @@ impl EmergencyGuardTrait for LiquidityPool {
     }
     fn set_pause_state(env: &Env, operation: u32, paused: bool) -> Result<(), GuardError> {
         DefaultEmergencyGuard::set_pause_state(env, operation, paused)
-    }
-    fn unpause(env: &Env, admin: Address, operation: u32) -> Result<(), GuardError> {
-        DefaultEmergencyGuard::unpause(env, admin, operation)
-    }
-    fn unpause_all(env: &Env, admin: Address) -> Result<(), GuardError> {
-        DefaultEmergencyGuard::unpause_all(env, admin)
     }
     fn emergency_pause_all(env: &Env, approvers: Vec<Address>) -> Result<(), GuardError> {
         DefaultEmergencyGuard::emergency_pause_all(env, approvers)
