@@ -250,6 +250,27 @@ pub struct AppConfig {
     /// Env: `JWT_PRIVATE_KEY` · Default: `None`
     pub jwt_private_key: Option<String>,
 
+    /// Redis key holding the JWT `token_version` counter (issue #759).
+    /// Incrementing this counter instantly invalidates all previously issued
+    /// tokens, since each JWT embeds the version it was minted with.
+    /// Env: `TOKEN_VERSION_REDIS_KEY` · Default: `"auth:token_version"`
+    #[serde(default = "default_token_version_redis_key")]
+    pub token_version_redis_key: String,
+
+    // --- Metrics endpoint auth (issue #763) ---
+
+    /// Bearer token required to access the `/metrics` endpoint.
+    /// When absent, access is governed by `metrics_allowed_ips` only.
+    /// Env: `METRICS_AUTH_TOKEN` · Default: `None`
+    #[serde(default)]
+    pub metrics_auth_token: Option<String>,
+
+    /// Comma-separated list of IP addresses allowed to access `/metrics`
+    /// without a bearer token. Empty → no IP allowlist.
+    /// Env: `METRICS_ALLOWED_IPS` · Default: `""`
+    #[serde(default)]
+    pub metrics_allowed_ips: String,
+
     // --- CORS ---
 
     /// Comma-separated list of allowed CORS origins.
@@ -441,6 +462,10 @@ fn default_app_env() -> String {
     "development".to_string()
 }
 
+fn default_token_version_redis_key() -> String {
+    "auth:token_version".to_string()
+}
+
 fn default_ledger_cache_ttl_secs() -> u64 {
     300
 }
@@ -544,6 +569,22 @@ impl AppConfig {
             );
         }
 
+        // Metrics endpoint must be protected in production (issue #763).
+        if self
+            .metrics_auth_token
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+            && self.metrics_allowed_ips.trim().is_empty()
+        {
+            errors.push(
+                "METRICS_AUTH_TOKEN: must be set (or METRICS_ALLOWED_IPS configured) in \
+                 production so the /metrics endpoint is not publicly accessible."
+                    .to_string(),
+            );
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -641,6 +682,8 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
         .set_default("cors_allowed_origins", "")?
         .set_default("allowed_origins", "")?
         .set_default("inbound_webhook_secret", "")?
+        .set_default("token_version_redis_key", default_token_version_redis_key())?
+        .set_default("metrics_allowed_ips", "")?
         .set_default(
             "webhook_timestamp_tolerance_secs",
             crate::webhook_validation::default_timestamp_tolerance_secs(),
@@ -920,6 +963,9 @@ mod tests {
             rpc_providers: String::new(),
             allowed_origins: String::new(),
             inbound_webhook_secret: String::new(),
+            token_version_redis_key: "auth:token_version".to_string(),
+            metrics_auth_token: Some("metrics-secret".to_string()),
+            metrics_allowed_ips: String::new(),
             webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
@@ -965,6 +1011,9 @@ mod tests {
             redis_url: "redis://127.0.0.1:6379".to_string(),
             rpc_providers: String::new(),
             inbound_webhook_secret: String::new(),
+            token_version_redis_key: "auth:token_version".to_string(),
+            metrics_auth_token: None,
+            metrics_allowed_ips: String::new(),
             webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
@@ -997,11 +1046,12 @@ mod tests {
             // All misconfigured fields must be reported in one shot.
             assert_eq!(
                 errors.len(),
-                6,
-                "expected 6 validation errors, got {}: {errors:#?}",
+                7,
+                "expected 7 validation errors, got {}: {errors:#?}",
                 errors.len()
             );
             assert!(errors.iter().any(|error| error.contains("SERVER_PORT")));
+            assert!(errors.iter().any(|error| error.contains("METRICS_AUTH_TOKEN")));
         } else {
             panic!("expected ConfigLoadError::Validation variant");
         }
@@ -1024,6 +1074,9 @@ mod tests {
             redis_url: "redis://127.0.0.1:6379".to_string(),
             rpc_providers: String::new(),
             inbound_webhook_secret: String::new(),
+            token_version_redis_key: "auth:token_version".to_string(),
+            metrics_auth_token: None,
+            metrics_allowed_ips: String::new(),
             webhook_timestamp_tolerance_secs: 300,
             registry_instance_id: String::new(),
             registry_public_url: String::new(),
