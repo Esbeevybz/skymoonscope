@@ -1,11 +1,11 @@
 # Build stage
-FROM rust:1.80-slim-bookworm AS builder
+FROM rust:1.80.1-slim-bookworm AS builder
 WORKDIR /app
 COPY . .
 RUN cargo build --release -p soroscope-core
 
 # Final stage
-FROM debian:bookworm-slim
+FROM debian:bookworm-20240701-slim
 # Install required libraries
 RUN apt-get update && apt-get install -y libssl-dev ca-certificates curl && rm -rf /var/lib/apt/lists/*
 # Create non-root user/group with UID/GID 1001

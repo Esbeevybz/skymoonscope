@@ -1,7 +1,7 @@
 # ------------------------------------------------------------------------------
 # Stage 1: Cargo Chef Base
 # ------------------------------------------------------------------------------
-FROM lukemathwalker/cargo-chef:latest-rust-1-alpine AS chef
+FROM lukemathwalker/cargo-chef:0.1.68-rust-1.80-alpine AS chef
 WORKDIR /app
 
 # Install build-time dependencies (protoc for tonic-build, pkgconfig, openssl, C build tools)
@@ -37,7 +37,7 @@ RUN cargo build --release --bin soroscope-core && \
 # ------------------------------------------------------------------------------
 # Stage 4: Minimal Runtime Image (< 50 MB)
 # ------------------------------------------------------------------------------
-FROM alpine:3.20 AS runtime
+FROM alpine:3.20.1 AS runtime
 
 # Install minimal runtime dependencies (certificates for HTTPS/TLS, timezone data, libgcc)
 RUN apk add --no-cache \
