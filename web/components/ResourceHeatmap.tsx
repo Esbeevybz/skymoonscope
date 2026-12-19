@@ -1077,7 +1077,6 @@ export function ResourceHeatmap({ resourceCost, callGraph, hotspotCells: customH
                             key={cell.id}
                             cell={cell}
                             rank={actualRank}
-                            isHovered={hoveredCellId === cell.id}
                             breakpoints={breakpoints}
                             onHover={handleCellHover}
                             onLeave={handleCellLeave}
