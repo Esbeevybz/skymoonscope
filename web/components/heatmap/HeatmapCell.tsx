@@ -28,12 +28,13 @@ export interface CpuHotspotCell {
 export interface HeatmapCellProps {
   cell: CpuHotspotCell;
   rank?: number;
-  isHovered?: boolean;
   breakpoints?: ScaleBreakpoints;
   onHover?: (id: string) => void;
   onLeave?: () => void;
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;
+  /** Called with viewport-relative cursor coordinates on each mousemove */
+  onMouseMove?: (x: number, y: number) => void;
   onClick?: () => void;
   className?: string;
   style?: React.CSSProperties;
@@ -42,12 +43,12 @@ export interface HeatmapCellProps {
 function HeatmapCellComponent({
   cell,
   rank,
-  isHovered = false,
   breakpoints,
   onHover,
   onLeave,
   onMouseEnter,
   onMouseLeave,
+  onMouseMove,
   onClick,
   className,
   style,
@@ -76,12 +77,17 @@ function HeatmapCellComponent({
     }
   }, [onLeave, onMouseLeave]);
 
+  const handleMouseMove = useCallback((e: React.MouseEvent) => {
+    if (onMouseMove) {
+      onMouseMove(e.clientX, e.clientY);
+    }
+  }, [onMouseMove]);
+
   // Pre-compose static and dynamic class names efficiently
   const baseButtonClass =
     'group relative flex flex-col justify-between rounded-lg border p-2.5 text-left transition-transform duration-200 cursor-crosshair';
-  const hoverEffectClass = isHovered
-    ? 'scale-[1.06] z-20 ring-2 ring-white/20 shadow-lg'
-    : 'hover:scale-[1.02]';
+  const hoverEffectClass =
+    'hover:scale-[1.06] hover:z-20 hover:ring-2 hover:ring-white/20 hover:shadow-lg';
 
   return (
     <button
@@ -90,6 +96,7 @@ function HeatmapCellComponent({
       onClick={onClick}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
+      onMouseMove={handleMouseMove}
       className={className ? cn(baseButtonClass, clr.bg, clr.border, hoverEffectClass, className) : `${baseButtonClass} ${clr.bg} ${clr.border} ${hoverEffectClass}`}
       style={{ minHeight: '84px', ...style }}
     >

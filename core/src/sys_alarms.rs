@@ -47,7 +47,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, System};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Default alarm threshold, matching the spec from issue #592.
 pub const DEFAULT_THRESHOLD_PERCENT: f64 = 85.0;
@@ -373,6 +373,24 @@ impl AlertDeduper {
     }
 }
 
+/// Severity of a [`SysAlarmEvent`].
+///
+/// Resource-threshold alarms are informational (`Warning`); subsystem
+/// failures that need operator attention — a worker pool death-loop, a
+/// poisoned mutex — are raised as `Critical`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmSeverity {
+    Warning,
+    Critical,
+}
+
+impl Default for AlarmSeverity {
+    fn default() -> Self {
+        Self::Warning
+    }
+}
+
 /// JSON payload posted to the webhook on threshold events. Kept stable
 /// for downstream scrapers / pagers.
 #[derive(Debug, Clone, Serialize)]
@@ -382,6 +400,14 @@ pub struct SysAlarmEvent {
     pub event: &'static str,
     /// Emitting subsystem, e.g. `"cpu"`, `"memory"`, or `"fee_collector"`.
     pub resource: &'static str,
+    /// Alarm severity. Defaults to `Warning` for resource-threshold events.
+    #[serde(default)]
+    pub severity: AlarmSeverity,
+    /// Free-form human-readable detail, e.g. the consecutive failure count
+    /// that tripped a worker-pool death-loop alarm. Empty for resource
+    /// threshold events.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
     pub value_percent: f64,
     pub threshold_percent: f64,
     pub process_memory_bytes: u64,
@@ -389,6 +415,15 @@ pub struct SysAlarmEvent {
     pub pid: u32,
     pub node_id: Option<String>,
     pub timestamp: chrono::DateTime<chrono::Utc>,
+    /// Severity of the event. Defaults to [`AlarmSeverity::Warning`] for
+    /// the sampling monitor's breach/recovery events; ad-hoc callers set
+    /// it explicitly via [`emit_ad_hoc_alarm`].
+    #[serde(default)]
+    pub severity: AlarmSeverity,
+    /// Optional human-readable detail for ad-hoc alarms. `None` for the
+    /// sampling monitor's threshold events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// Background tokio task that owns the `sysinfo::System` handle. Spawn
@@ -600,6 +635,8 @@ impl SysAlarmMonitor {
         let payload = SysAlarmEvent {
             event,
             resource,
+            severity: AlarmSeverity::Warning,
+            detail: String::new(),
             value_percent,
             threshold_percent: self.config.threshold_percent,
             process_memory_bytes,
@@ -607,10 +644,96 @@ impl SysAlarmMonitor {
             pid: std::process::id(),
             node_id: node_id.map(|s| s.to_string()),
             timestamp: chrono::Utc::now(),
+            severity: if currently_above {
+                AlarmSeverity::Warning
+            } else {
+                AlarmSeverity::Info
+            },
+            message: None,
         };
 
         emit_sys_alarm(self.config.webhook_url.as_deref(), &payload).await;
     }
+}
+
+/// Emit an ad-hoc alarm from a non-sampling subsystem (e.g. the leader
+/// lock reporting Redis connection failures) with an explicit severity
+/// and message.
+///
+/// This reuses the exact same webhook transport as
+/// [`SysAlarmMonitor::fire_alert`] via [`emit_sys_alarm`], so operators
+/// have one alert channel and one payload shape regardless of which
+/// subsystem raised the alarm. The event is also logged at a level that
+/// matches `severity` so log-only deployments still see it.
+///
+/// `deduper` / `dedup_window` are optional: pass `Some` to rate limit a
+/// flapping condition (the caller owns the [`AlertDeduper`] so state
+/// persists across calls), or `None` to always emit.
+pub async fn emit_ad_hoc_alarm(
+    webhook_url: Option<&str>,
+    deduper: Option<&mut AlertDeduper>,
+    dedup_window: Duration,
+    severity: AlarmSeverity,
+    event: &'static str,
+    resource: &'static str,
+    message: impl Into<String>,
+) {
+    if let Some(deduper) = deduper {
+        if !deduper.should_emit(resource, Instant::now(), dedup_window) {
+            debug!(
+                resource,
+                event,
+                severity = severity.as_str(),
+                window_secs = dedup_window.as_secs(),
+                "Suppressing duplicate ad-hoc alarm inside dedup window"
+            );
+            return;
+        }
+    }
+
+    let message = message.into();
+    match severity {
+        AlarmSeverity::Critical => warn!(
+            resource,
+            event,
+            severity = severity.as_str(),
+            message = %message,
+            "Critical subsystem alarm"
+        ),
+        AlarmSeverity::Warning => warn!(
+            resource,
+            event,
+            severity = severity.as_str(),
+            message = %message,
+            "Subsystem alarm"
+        ),
+        AlarmSeverity::Info => info!(
+            resource,
+            event,
+            severity = severity.as_str(),
+            message = %message,
+            "Subsystem alarm"
+        ),
+    }
+
+    let payload = SysAlarmEvent {
+        event,
+        resource,
+        value_percent: 0.0,
+        threshold_percent: 0.0,
+        process_memory_bytes: 0,
+        total_memory_bytes: 0,
+        pid: std::process::id(),
+        node_id: std::env::var(ENV_INSTANCE_ID)
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .filter(|s| !s.trim().is_empty()),
+        timestamp: chrono::Utc::now(),
+        severity,
+        message: Some(message),
+    };
+
+    emit_sys_alarm(webhook_url, &payload).await;
 }
 
 /// POST a [`SysAlarmEvent`] to the configured webhook, using the same
@@ -647,6 +770,51 @@ pub async fn emit_sys_alarm(webhook_url: Option<&str>, payload: &SysAlarmEvent) 
             warn!(error = %err, url, "Failed to POST sysalarm webhook");
         }
     }
+}
+
+/// Raise a `Critical`-severity [`SysAlarmEvent`] from a non-resource-monitor
+/// code path (worker-pool death-loops, poisoned mutexes, …).
+///
+/// Builds the payload once so callers such as `worker_pool.rs` and
+/// `simulation_service.rs` do not duplicate payload construction, logs it at
+/// `error!` level, and forwards it through [`emit_sys_alarm`] — which is a
+/// no-op beyond the log when no webhook URL is configured.
+///
+/// `event` and `resource` are `&'static str` so the payload stays cheap to
+/// build on a hot failure path; `detail` carries the human-readable context
+/// (e.g. `"consecutive_failures=12"`).
+pub async fn emit_critical_alarm(
+    webhook_url: Option<&str>,
+    event: &'static str,
+    resource: &'static str,
+    detail: &str,
+) {
+    error!(
+        event,
+        resource,
+        detail,
+        severity = "critical",
+        "Critical sysalarm raised"
+    );
+
+    let payload = SysAlarmEvent {
+        event,
+        resource,
+        severity: AlarmSeverity::Critical,
+        detail: detail.to_string(),
+        value_percent: 0.0,
+        threshold_percent: 0.0,
+        process_memory_bytes: 0,
+        total_memory_bytes: 0,
+        pid: std::process::id(),
+        node_id: std::env::var(ENV_INSTANCE_ID)
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .filter(|s| !s.trim().is_empty()),
+        timestamp: chrono::Utc::now(),
+    };
+
+    emit_sys_alarm(webhook_url, &payload).await;
 }
 
 #[cfg(test)]
@@ -853,6 +1021,8 @@ mod tests {
         let event = SysAlarmEvent {
             event: "threshold_breach",
             resource: "cpu",
+            severity: AlarmSeverity::Warning,
+            detail: String::new(),
             value_percent: 92.5,
             threshold_percent: 85.0,
             process_memory_bytes: 123_456_789,
@@ -860,13 +1030,31 @@ mod tests {
             pid: 4242,
             node_id: Some("node-a".to_string()),
             timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            severity: AlarmSeverity::Warning,
+            message: None,
         };
         let json = serde_json::to_string(&event).expect("serialize");
         assert!(json.contains("\"event\":\"threshold_breach\""));
         assert!(json.contains("\"resource\":\"cpu\""));
+        assert!(json.contains("\"severity\":\"warning\""));
         assert!(json.contains("\"value_percent\":92.5"));
         assert!(json.contains("\"pid\":4242"));
         assert!(json.contains("\"node_id\":\"node-a\""));
+        // Empty detail is omitted from the payload.
+        assert!(!json.contains("\"detail\""));
+    }
+
+    #[tokio::test]
+    async fn emit_critical_alarm_without_webhook_is_a_noop() {
+        // No URL configured: the helper must log and return without a
+        // network call (and without panicking).
+        emit_critical_alarm(
+            None,
+            "worker_pool_death_loop",
+            "worker_pool",
+            "consecutive_failures=12",
+        )
+        .await;
     }
 
     // ── Config-from-env tests ──────────────────────────────────────────
@@ -1055,6 +1243,8 @@ mod tests {
         let payload = SysAlarmEvent {
             event: "fee_store_write_failed",
             resource: "fee_collector",
+            severity: AlarmSeverity::Warning,
+            detail: String::new(),
             value_percent: 5.0,
             threshold_percent: 5.0,
             process_memory_bytes: 3,
@@ -1062,6 +1252,8 @@ mod tests {
             pid: std::process::id(),
             node_id: None,
             timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            severity: AlarmSeverity::Warning,
+            message: None,
         };
 
         // No URL configured: the helper must return without attempting a

@@ -23,6 +23,9 @@ mod routing;
 pub mod rpc_provider;
 mod rpc_throttle;
 mod runner;
+mod shared_results_domain;
+mod shared_results_handlers;
+mod shared_results_store;
 mod simulation;
 mod simulation_service;
 mod task_queue;
@@ -46,6 +49,10 @@ use crate::insights::InsightsEngine;
 use crate::jobs::{JobQueue, JobQueueConfig, JobWorker};
 use crate::merkle_tree::MerkleTree;
 use crate::rpc_provider::{ProviderRegistry, RegistryConfig, RegistrySnapshot, RpcProvider};
+use crate::shared_results_handlers::{
+    check_share_exists, create_share, delete_share, get_share, SharedResultsState,
+};
+use crate::shared_results_store::SharedResultsStore;
 use crate::simulation::{SimulationEngine, SimulationMode, SimulationResult};
 use crate::ws::SimulationBus;
 use crate::worker_pool::EventWorkerPool;
@@ -58,7 +65,7 @@ use axum::{
     Extension, Router,
 };
 use config::{Config, ConfigError};
-use prometheus::{Encoder, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder};
+use prometheus::{Encoder, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use simulation_service::{AnalysisResult, SimulationMetric, SimulationService};
@@ -139,6 +146,11 @@ struct AppConfig {
     /// Pre-shared secret for inbound webhook HMAC validation.
     #[serde(default = "default_inbound_webhook_secret")]
     inbound_webhook_secret: String,
+
+    /// Allowed inbound webhook clock skew in seconds; zero requires the current second.
+    /// Env: `WEBHOOK_TIMESTAMP_TOLERANCE_SECS`; default: 300.
+    #[serde(default = "crate::webhook_validation::default_timestamp_tolerance_secs")]
+    webhook_timestamp_tolerance_secs: u64,
     /// Job timeout in seconds (default 300).
     #[serde(default = "default_job_timeout_secs")]
     job_timeout_secs: u64,
@@ -151,6 +163,9 @@ struct AppConfig {
     /// Fee data collection interval in seconds (default 5).
     #[serde(default = "default_fee_collection_interval")]
     fee_collection_interval_secs: u64,
+    /// TTL in seconds for cached latest-ledger fee market RPC data (default 1).
+    #[serde(default = "default_fee_market_cache_ttl")]
+    fee_market_cache_ttl_secs: u64,
     /// Fee data retention period in days (default 30).
     #[serde(default = "default_fee_retention_days")]
     fee_retention_days: u32,
@@ -170,6 +185,14 @@ struct AppConfig {
     /// L2 treats it as stale. Default 100 ≈ 8 minutes at 5 s/ledger.
     #[serde(default = "default_max_ledger_age")]
     max_ledger_age: u32,
+    /// TTL in seconds for the in-memory contract ledger cache (default 300).
+    #[serde(default = "default_ledger_cache_ttl_secs")]
+    ledger_cache_ttl_secs: u64,
+    /// Maximum number of simulations a single API key may run concurrently
+    /// before the service rejects further requests with `429 Too Many Requests`.
+    /// Env: `MAX_CONCURRENT_SIMULATIONS_PER_KEY` · Default: `8`
+    #[serde(default = "default_max_concurrent_simulations_per_key")]
+    max_concurrent_simulations_per_key: usize,
     /// Maximum on-disk simulation cache size in megabytes (default 100).
     #[serde(default = "default_max_cache_size_mb")]
     max_cache_size_mb: u64,
@@ -180,7 +203,14 @@ struct AppConfig {
     /// Broadcast channel capacity for the WebSocket event bus (issue #565).
     /// Controls the per-subscriber in-flight event buffer; slow consumers
     /// that fall behind receive `RecvError::Lagged` (backpressure via drop).
-    /// Clamped to [16, 65536]. Default 256.
+    /// Clamped to [16, 65536]; a value outside that range is adjusted and a
+    /// warning is logged at startup.
+    ///
+    /// Tradeoff: memory per subscriber grows linearly with this value, so a
+    /// larger capacity keeps more buffered events (fewer dropped events under
+    /// bursty load) at the cost of more RAM per connected subscriber. Raise it
+    /// for high-throughput deployments; the 65536 ceiling keeps a
+    /// misconfiguration from exhausting memory. Default 256.
     #[serde(default = "default_event_bus_capacity")]
     event_bus_capacity: usize,
     /// Emit structured JSON log lines instead of the default human-readable
@@ -200,6 +230,23 @@ struct AppConfig {
     /// Env: `ALARM_DEDUP_WINDOW_SECS`. Default 60.
     #[serde(default = "default_alarm_dedup_window_secs")]
     alarm_dedup_window_secs: u64,
+    /// Number of consecutive provider failures before the circuit breaker
+    /// opens (issue #507). Env: `CIRCUIT_BREAKER_THRESHOLD`. Default 3.
+    #[serde(default = "default_circuit_breaker_threshold")]
+    circuit_breaker_threshold: u32,
+    /// Seconds a tripped circuit breaker stays open before probing the
+    /// provider again (issue #507). Env: `CIRCUIT_BREAKER_COOLDOWN_SECS`.
+    /// Default 300 (5 minutes).
+    #[serde(default = "default_circuit_breaker_cooldown_secs")]
+    circuit_breaker_cooldown_secs: u64,
+    /// Bearer token required to access `/metrics` (issue #763). When empty,
+    /// only IPs in `metrics_allowed_ips` may access the endpoint.
+    #[serde(default)]
+    metrics_auth_token: String,
+    /// Comma-separated list of IP addresses allowed to access `/metrics`
+    /// without a bearer token (issue #763).
+    #[serde(default)]
+    metrics_allowed_ips: String,
 }
 
 fn default_health_check_interval() -> u64 {
@@ -242,6 +289,10 @@ fn default_fee_collection_interval() -> u64 {
     5
 }
 
+fn default_fee_market_cache_ttl() -> u64 {
+    1
+}
+
 fn default_fee_retention_days() -> u32 {
     30
 }
@@ -264,6 +315,14 @@ fn default_max_ledger_age() -> u32 {
     100
 }
 
+fn default_ledger_cache_ttl_secs() -> u64 {
+    300
+}
+
+fn default_max_concurrent_simulations_per_key() -> usize {
+    8
+}
+
 fn default_max_cache_size_mb() -> u64 {
     100
 }
@@ -278,6 +337,16 @@ fn default_event_bus_capacity() -> usize {
 /// library config surface agree on a single default.
 fn default_alarm_dedup_window_secs() -> u64 {
     60
+}
+
+/// Default circuit-breaker failure threshold (issue #507).
+fn default_circuit_breaker_threshold() -> u32 {
+    3
+}
+
+/// Default circuit-breaker cooldown in seconds (issue #507).
+fn default_circuit_breaker_cooldown_secs() -> u64 {
+    300
 }
 
 fn default_allowed_origins() -> String {
@@ -328,15 +397,25 @@ fn load_config() -> Result<AppConfig, ConfigError> {
         .set_default("simulation_mode", "failover")?
         .set_default("database_url", "sqlite://sky-moon-scope.db")?
         .set_default("inbound_webhook_secret", "")?
+        .set_default(
+            "webhook_timestamp_tolerance_secs",
+            crate::webhook_validation::default_timestamp_tolerance_secs(),
+        )?
         .set_default("job_timeout_secs", 300)?
         .set_default("max_concurrent_jobs", 10)?
         .set_default("event_worker_threads", 4)?
         .set_default("fee_collection_interval_secs", 5)?
+        .set_default("fee_market_cache_ttl_secs", 1)?
         .set_default("fee_retention_days", 30)?
         .set_default("fee_analysis_enabled", true)?
         .set_default("emergency_verification_paused", false)?
         .set_default("disk_cache_path", "")?
         .set_default("max_ledger_age", 100)?
+        .set_default("ledger_cache_ttl_secs", default_ledger_cache_ttl_secs())?
+        .set_default(
+            "max_concurrent_simulations_per_key",
+            default_max_concurrent_simulations_per_key(),
+        )?
         .set_default("max_cache_size_mb", 100)?
         .set_default("cors_allowed_origins", "")?
         .set_default("event_bus_capacity", 256)?
@@ -350,7 +429,18 @@ fn load_config() -> Result<AppConfig, ConfigError> {
         .set_default("allowed_origins", "")?
         .build()?;
 
-    settings.try_deserialize()
+    let app_config: AppConfig = settings.try_deserialize()?;
+    if app_config.server_port == 0
+        && env::var("APP_ENV")
+            .is_ok_and(|environment| environment.eq_ignore_ascii_case("production"))
+    {
+        return Err(ConfigError::Message(
+            "SERVER_PORT must be between 1 and 65535 in production; port 0 requests an OS-assigned port."
+                .to_string(),
+        ));
+    }
+
+    Ok(app_config)
 }
 
 /// Build the tracing `EnvFilter` from the configured log directive
@@ -563,17 +653,28 @@ pub(crate) struct AppMetrics {
     indexing_errors_total: IntCounterVec,
     /// Depth of background job queues, by queue name.
     job_queue_depth: prometheus::GaugeVec,
+    /// Persisted dead-letter fee records still awaiting operator recovery.
+    dead_letter_fee_records_unprocessed: IntGauge,
 }
 
 impl AppMetrics {
     fn new() -> Result<Self, prometheus::Error> {
+        // Keep metric state instance-local so separate test fixtures cannot leak gauge values.
         let registry = Registry::new();
 
         let simulation_latency_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "simulation_latency_seconds",
                 "Latency of simulation requests in seconds",
-            ),
+            )
+            // Explicit buckets so long-running simulations keep granularity for
+            // p99 alerting (ISSUE-067). The 15.0, 30.0 and 45.0 boundaries map
+            // to 15 000 ms, 30 000 ms and 45 000 ms, with 60.0 s as the top
+            // finite bucket.
+            .buckets(vec![
+                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
+                60.0,
+            ]),
             &["endpoint"],
         )?;
         let rpc_error_count_total = IntCounterVec::new(
@@ -605,26 +706,47 @@ impl AppMetrics {
             &["host"],
         )?;
         let host_memory_usage_percent = prometheus::GaugeVec::new(
+            Opts::new(
                 "host_memory_usage_percent",
                 "Host-wide memory usage percentage (0-100) sampled by the system alarm monitor",
+            ),
+            &["host"],
+        )?;
         let process_memory_bytes = prometheus::GaugeVec::new(
+            Opts::new(
                 "process_memory_bytes",
                 "Resident memory size of the Sky Moon Scope process in bytes",
+            ),
             &["process"],
+        )?;
         let indexing_latency_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "indexing_latency_seconds",
                 "Latency of ledger indexing/collection cycles in seconds",
+            ),
             &["stage"],
+        )?;
         let events_processed_total = IntCounterVec::new(
+            Opts::new(
                 "events_processed_total",
                 "Total number of ledger events successfully processed",
+            ),
+            &["stage"],
+        )?;
         let indexing_errors_total = IntCounterVec::new(
+            Opts::new(
                 "indexing_errors_total",
                 "Total number of indexing cycle failures",
+            ),
+            &["stage"],
+        )?;
         let job_queue_depth = prometheus::GaugeVec::new(
             Opts::new("job_queue_depth", "Current depth of background job queues"),
             &["queue"],
+        )?;
+        let dead_letter_fee_records_unprocessed = IntGauge::new(
+            "dead_letter_fee_records_unprocessed",
+            "Persisted dead-letter fee records awaiting operator recovery",
         )?;
 
         registry.register(Box::new(simulation_latency_seconds.clone()))?;
@@ -638,6 +760,7 @@ impl AppMetrics {
         registry.register(Box::new(events_processed_total.clone()))?;
         registry.register(Box::new(indexing_errors_total.clone()))?;
         registry.register(Box::new(job_queue_depth.clone()))?;
+        registry.register(Box::new(dead_letter_fee_records_unprocessed.clone()))?;
 
         Ok(Self {
             registry,
@@ -652,8 +775,39 @@ impl AppMetrics {
             events_processed_total,
             indexing_errors_total,
             job_queue_depth,
+            dead_letter_fee_records_unprocessed,
         })
     }
+}
+
+/// Fee calculation mode for a simulation request.
+///
+/// When absent (or set to `"simulated"`), the engine computes the fee
+/// automatically from the measured Soroban resource consumption using the
+/// standard formula:
+///
+/// ```text
+/// cost_stroops = cpu_instructions / 10_000
+///              + ram_bytes / 1_024
+///              + (ledger_read_bytes + ledger_write_bytes) / 1_024
+/// ```
+///
+/// When set to `"custom"`, the caller supplies an explicit `cost_stroops`
+/// value that completely replaces the simulated figure. This is useful for
+/// what-if analysis (e.g. "what would this call cost at mainnet fee levels?")
+/// without having to run a separate simulation.
+#[derive(Debug, Clone, Deserialize, ToSchema, PartialEq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum FeeMode {
+    /// Derive the fee automatically from the simulation result (default).
+    Simulated,
+    /// Override the simulated fee with a caller-supplied value.
+    Custom {
+        /// The exact fee to report in the response, in stroops (1 XLM = 10 000 000 stroops).
+        /// Must be greater than zero.
+        #[schema(example = 5000)]
+        cost_stroops: u64,
+    },
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -674,6 +828,13 @@ pub struct AnalyzeRequest {
     #[serde(default)]
     #[schema(example = false)]
     pub include_merkle_tree: Option<bool>,
+    /// Fee calculation mode.
+    ///
+    /// Omit (or set to `{"mode":"simulated"}`) to compute the fee from the
+    /// simulation result. Set to `{"mode":"custom","cost_stroops":<value>}` to
+    /// override the simulated fee with a caller-supplied stroop amount.
+    #[serde(default)]
+    pub fee_mode: Option<FeeMode>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -693,9 +854,17 @@ pub struct ResourceReport {
     /// Transaction size in bytes
     #[schema(example = 450)]
     pub transaction_size_bytes: u64,
-    /// Estimated cost in stroops
+    /// Estimated cost in stroops.
+    ///
+    /// Reflects the simulated resource cost when `fee_override_active` is
+    /// `false`, or the caller-supplied value from a `Custom` fee mode when
+    /// `fee_override_active` is `true`.
     #[schema(example = 1000)]
     pub cost_stroops: u64,
+    /// Whether the fee was overridden by a caller-supplied `FeeMode::Custom`
+    /// value rather than computed from the simulation.
+    #[schema(example = false)]
+    pub fee_override_active: bool,
     /// Report showing which data was injected vs live
     pub state_dependency: Option<Vec<StateDependencyReport>>,
     /// TTL status for touched ledger entries and extension suggestions.
@@ -704,6 +873,8 @@ pub struct ResourceReport {
     pub nutrition: NutritionReport,
     /// Cross-contract call graph
     pub call_graph: Option<crate::simulation::CallGraph>,
+    /// Maximum contract-to-contract call nesting depth (root = 1)
+    pub max_call_depth: Option<usize>,
     /// Call graph in Mermaid format
     pub call_graph_mermaid: Option<String>,
     /// Snapshot of the ledger state used/touched during simulation
@@ -955,6 +1126,7 @@ fn to_report(
     result: &SimulationResult,
     insights_engine: &InsightsEngine,
     merkle_tree_root: Option<String>,
+    fee_override_active: bool,
 ) -> ResourceReport {
     let insights_report = insights_engine.analyze(&result.resources);
 
@@ -965,6 +1137,7 @@ fn to_report(
         ledger_write_bytes: result.resources.ledger_write_bytes,
         transaction_size_bytes: result.resources.transaction_size_bytes,
         cost_stroops: result.cost_stroops,
+        fee_override_active,
         state_dependency: result.state_dependency.as_ref().map(|deps| {
             deps.iter()
                 .map(|d| StateDependencyReport {
@@ -1014,6 +1187,7 @@ fn to_report(
                 .collect(),
         },
         call_graph: result.call_graph.clone(),
+        max_call_depth: result.call_graph.as_ref().map(|graph| graph.max_depth()),
         call_graph_mermaid: result.call_graph.as_ref().map(|g| g.to_mermaid()),
         state_snapshot: result.state_snapshot.clone(),
         protocol_version: result.protocol_version,
@@ -1057,11 +1231,12 @@ async fn analyze(
     tracing::info!("Received analyze request");
 
     let args = payload.args.clone().unwrap_or_default();
-    let cache_key = SimulationCache::generate_key_with_network(
+    let wasm_hash = state.engine.local_wasm_hash(&payload.contract_id).await?;
+    let cache_key = SimulationCache::generate_key(
         &payload.contract_id,
         &payload.function_name,
         &args,
-        &state.network_passphrase,
+        wasm_hash.as_ref().map(|hash| hash.as_slice()),
     );
 
     // Track simulation latency
@@ -1178,6 +1353,27 @@ async fn analyze(
         None
     };
 
+    // Apply fee mode override: if the caller supplied a Custom fee mode,
+    // replace the simulated cost_stroops with the provided value.
+    let (result, fee_override_active) = match payload.fee_mode {
+        Some(FeeMode::Custom { cost_stroops }) => {
+            if cost_stroops == 0 {
+                return Err(AppError::BadRequest(
+                    "fee_mode.cost_stroops must be greater than zero".to_string(),
+                ));
+            }
+            tracing::info!(
+                simulated_cost_stroops = result.cost_stroops,
+                custom_cost_stroops = cost_stroops,
+                "Applying custom fee mode override"
+            );
+            let mut overridden = result;
+            overridden.cost_stroops = cost_stroops;
+            (overridden, true)
+        }
+        _ => (result, false),
+    };
+
     let mut headers = HeaderMap::new();
     headers.insert(
         HeaderName::from_static("x-sky-moon-scope-cache"),
@@ -1191,7 +1387,7 @@ async fn analyze(
 
     Ok((
         headers,
-        Json(to_report(&result, &state.insights_engine, merkle_tree_root)),
+        Json(to_report(&result, &state.insights_engine, merkle_tree_root, fee_override_active)),
     ))
 }
 
@@ -1313,7 +1509,7 @@ async fn analyze_wasm(
         protocol_version: payload.protocol_version.unwrap_or(20),
     };
 
-    let report = to_report(&sim_result, &state.insights_engine, None);
+    let report = to_report(&sim_result, &state.insights_engine, None, false);
     state
         .metrics
         .resource_utilization_percent
@@ -1321,6 +1517,105 @@ async fn analyze_wasm(
         .set(report.nutrition.efficiency_score as f64);
 
     Ok(Json(report))
+}
+
+/// Configuration for `/metrics` access control (issue #763).
+#[derive(Clone, Default)]
+struct MetricsAuthConfig {
+    token: Option<String>,
+    allowed_ips: Vec<String>,
+}
+
+impl MetricsAuthConfig {
+    fn from_env() -> Self {
+        let token = env::var("METRICS_AUTH_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        let allowed_ips = env::var("METRICS_ALLOWED_IPS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self {
+            token,
+            allowed_ips,
+        }
+    }
+}
+
+/// Middleware guarding `/metrics` (issue #763). Accepts either a matching
+/// `Authorization: Bearer <METRICS_AUTH_TOKEN>` header or a request from an
+/// allowlisted IP in `METRICS_ALLOWED_IPS`; returns 401 otherwise.
+async fn metrics_auth_middleware(
+    State(config): State<Arc<MetricsAuthConfig>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let bearer_ok = config.token.as_deref().is_some_and(|expected| {
+        req.headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|provided| provided == expected)
+    });
+
+    let ip_ok = if config.allowed_ips.is_empty() {
+        false
+    } else {
+        let forwarded = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(|s| s.trim().to_string());
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip().to_string());
+        forwarded
+            .or(peer)
+            .is_some_and(|ip| config.allowed_ips.iter().any(|allowed| allowed == &ip))
+    };
+
+    if bearer_ok || ip_ok {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response()
+    }
+}
+
+/// Middleware that assigns a UUID v4 `request_id` to every request (issue #762).
+/// Honors an incoming `x-request-id` header when present, injects the id into
+/// the active tracing span so all log lines within the request carry it, and
+/// echoes it back in the `x-request-id` response header.
+async fn request_id_middleware(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let span = tracing::info_span!("request", request_id = %request_id);
+    let _guard = span.enter();
+
+    let mut response = next.run(req).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-request-id"),
+            value,
+        );
+    }
+    response
 }
 
 async fn metrics_handler(
@@ -1719,6 +2014,7 @@ pub struct GasGolfingResponse {
     responses(
         (status = 200, description = "Gas golfing analysis completed", body = GasGolfingResponse),
         (status = 400, description = "Invalid WASM data"),
+        (status = 413, description = "WASM payload exceeds the 2 MB limit"),
         (status = 500, description = "Analysis failed")
     ),
     tag = "Analysis"
@@ -1734,9 +2030,30 @@ async fn analyze_gas_golfing(
         "Received gas golfing analysis request"
     );
 
+    // ── Enforce the per-request WASM size cap before decoding (issue #529) ──
+    // Base64 expands by 4/3, so bound the encoded payload first to avoid
+    // allocating a large decoded buffer for oversized inputs.
+    const MAX_WASM_BYTES: usize = 2 * 1024 * 1024; // 2 MB
+    const MAX_BASE64_LEN: usize = (MAX_WASM_BYTES / 3 + 1) * 4;
+    if payload.wasm_bytes.len() > MAX_BASE64_LEN {
+        return Err(AppError::PayloadTooLarge(format!(
+            "WASM file too large: encoded payload of {} bytes exceeds the {} byte (2 MB) decoded limit",
+            payload.wasm_bytes.len(),
+            MAX_WASM_BYTES,
+        )));
+    }
+
     let wasm_bytes = BASE64
         .decode(&payload.wasm_bytes)
         .map_err(|e| AppError::BadRequest(format!("Invalid base64 WASM data: {}", e)))?;
+
+    if wasm_bytes.len() > MAX_WASM_BYTES {
+        return Err(AppError::PayloadTooLarge(format!(
+            "WASM file too large: {} bytes exceeds the {} byte (2 MB) limit",
+            wasm_bytes.len(),
+            MAX_WASM_BYTES,
+        )));
+    }
 
     let contract_name = payload.contract_name.clone();
 
@@ -1891,13 +2208,17 @@ async fn fee_analytics(
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        analyze, analyze_wasm, optimize_limits, compare_handler,
+        analyze, analyze_wasm, analyze_wasm_profile, analyze_wasm_branches,
+        optimize_limits, compare_handler, analyze_gas_golfing,
         auth::challenge_handler, auth::verify_handler, auth::jwks_handler,
-        fee_recommend, fee_history, fee_analytics, batch_contract_state
+        fee_recommend, fee_history, fee_analytics, batch_contract_state,
+        health_check, healthz, readyz,
+        registry_providers, registry_peers, registry_gossip,
+        leader_health, incoming_webhook
     ),
     components(schemas(
         AnalyzeRequest, AnalyzeWasmRequest, AnalyzeWasmBranchesRequest,
-        WasmBranchAnalysisResponse, ResourceReport,
+        WasmBranchAnalysisResponse, ResourceReport, FeeMode,
         OptimizeLimitsRequest, OptimizeLimitsResponse,
         CompareApiResponse, RegressionReport, ResourceDelta, RegressionFlag,
         crate::wasm_branch_analysis::BranchInfo,
@@ -1915,21 +2236,57 @@ async fn fee_analytics(
         crate::fee_analytics::MarketConditions,
         crate::fee_analytics::ModelBreakdown,
         crate::fee_analytics::TrendDirection,
-        BatchStateItem, BatchStateRequest, ContractStateResult, BatchStateResponse
+        GasGolfingRequest, GasGolfingResponse,
+        crate::gas_golfing::GasGolfingReport,
+        ProfileRequest, ProfileResponse,
+        crate::profiling_webhooks::ProfilingWebhookConfig,
+        BatchStateItem, BatchStateRequest, ContractStateResult, BatchStateResponse,
+        crate::rpc_provider::ProviderHealthReport,
+        crate::rpc_provider::PeerHealthReport,
+        crate::rpc_provider::RegistrySnapshot
     )),
     tags(
         (name = "Analysis", description = "Soroban contract resource analysis endpoints"),
         (name = "Auth", description = "SEP-10 wallet authentication"),
         (name = "Fee Market", description = "Stellar/Soroban fee market analysis and prediction"),
-        (name = "Streaming", description = "WebSocket real-time simulation progress streaming")
+        (name = "Streaming", description = "WebSocket real-time simulation progress streaming"),
+        (name = "Contracts", description = "Contract state snapshot endpoints"),
+        (name = "Health", description = "Liveness, readiness and leader-lock health probes"),
+        (name = "Registry", description = "RPC provider registry gossip and health endpoints"),
+        (name = "Webhooks", description = "Inbound webhook ingestion")
+    ),
+    servers(
+        (url = "/", description = "Current deployment")
     ),
     info(
         title = "Sky Moon Scope API",
         version = "0.1.0",
-        description = "API for analyzing Soroban smart contract resource consumption and fee market predictions"
+        description = "API for analyzing Soroban smart contract resource consumption and fee market predictions. \
+                       The machine-readable OpenAPI 3.1 document is served at `/openapi.json`."
     )
 )]
 struct ApiDoc;
+
+/// `GET /openapi.json` — serves the generated OpenAPI 3.1 document.
+async fn openapi_json() -> impl IntoResponse {
+    let spec = ApiDoc::openapi();
+    match spec.to_json() {
+        Ok(json) => (
+            StatusCode::OK,
+            [(HeaderName::from_static("content-type"), HeaderValue::from_static("application/json"))],
+            json,
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to serialize OpenAPI document");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "failed to serialize OpenAPI document" })),
+            )
+                .into_response()
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, ToSchema)]
 struct BatchStateItem {
@@ -2052,14 +2409,35 @@ async fn incoming_webhook(
     StatusCode::OK
 }
 
+#[utoipa::path(
+    get,
+    path = "/health",
+    responses((status = 200, description = "Service is healthy", body = String)),
+    tag = "Health"
+)]
 async fn health_check() -> &'static str {
     "OK"
 }
 
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    responses((status = 200, description = "Process is alive")),
+    tag = "Health"
+)]
 async fn healthz() -> StatusCode {
     StatusCode::OK
 }
 
+#[utoipa::path(
+    get,
+    path = "/readyz",
+    responses(
+        (status = 200, description = "All dependencies are ready"),
+        (status = 503, description = "At least one dependency is unavailable")
+    ),
+    tag = "Health"
+)]
 async fn readyz(State(state): State<Arc<AppState>>) -> StatusCode {
     let providers_healthy = !state.provider_registry.healthy_providers().await.is_empty();
     let db_healthy = state.fee_store.get_sample_count().await.is_ok();
@@ -2112,18 +2490,37 @@ async fn readyz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/registry/providers",
+    responses((status = 200, description = "Health reports for all configured RPC providers", body = Vec<crate::rpc_provider::ProviderHealthReport>)),
+    tag = "Registry"
+)]
 async fn registry_providers(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<crate::rpc_provider::ProviderHealthReport>> {
     Json(state.provider_registry.provider_reports().await)
 }
 
+#[utoipa::path(
+    get,
+    path = "/registry/peers",
+    responses((status = 200, description = "Health reports for all known registry peers", body = Vec<crate::rpc_provider::PeerHealthReport>)),
+    tag = "Registry"
+)]
 async fn registry_peers(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<crate::rpc_provider::PeerHealthReport>> {
     Json(state.provider_registry.peer_reports().await)
 }
 
+#[utoipa::path(
+    post,
+    path = "/registry/gossip",
+    request_body = RegistrySnapshot,
+    responses((status = 200, description = "Merged registry snapshot", body = RegistrySnapshot)),
+    tag = "Registry"
+)]
 async fn registry_gossip(
     State(state): State<Arc<AppState>>,
     Json(snapshot): Json<RegistrySnapshot>,
@@ -2131,1059 +2528,21 @@ async fn registry_gossip(
     state.provider_registry.merge_snapshot(snapshot).await;
     Json(state.provider_registry.registry_snapshot().await)
 }
-
-#[tokio::main]
-async fn main() {
-    opentelemetry::global::set_text_map_propagator(
-        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
-    );
-
-    // Config is loaded before the tracing subscriber so `rust_log` (sourced
-    // from the `RUST_LOG` env var, defaulting to "info") can drive log level
-    // filtering without recompiling the binary.
-    let config = load_config().expect("Failed to load configuration");
-
-    // ── Tracing init (#572: JSON format + x-request-id correlation) ────
-    let log_json = env::var("LOG_FORMAT").map(|v| v.to_lowercase() == "json").unwrap_or(false);
-    let filter = EnvFilter::from_default_env();
-    if log_json {
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer().json())
-            .init();
-    } else {
-            .with(tracing_subscriber::fmt::layer())
-    }
-        .with(build_env_filter(&config.rust_log))
-
-    tracing::info!(rust_log = %config.rust_log, "Sky Moon Scope Starting...");
-    tracing::info!("Sky Moon Scope initialized with config: {:?}", redacted_config(&config));
-    tracing::info!("Cache config: using in-memory (moka) MVP; Redis URL reserved for future migration");
-    if config.inbound_webhook_secret.is_empty() {
-        tracing::warn!(
-            "Inbound webhook secret is not configured; set INBOUND_WEBHOOK_SECRET or SKY_MOON_SCOPE_INBOUND_WEBHOOK_SECRET"
-        );
-    }
-
-    let args: Vec<String> = env::args().collect();
-
-    if args.len() > 1 && args[1] == "benchmark" {
-        tracing::info!("Starting Sky Moon Scope Benchmark...");
-
-        let possible_paths = vec![
-            "target/wasm32-unknown-unknown/release/soroban_token_contract.wasm",
-            "../target/wasm32-unknown-unknown/release/soroban_token_contract.wasm",
-        ];
-
-        let mut wasm_path = None;
-        for p in possible_paths {
-            let path = PathBuf::from(p);
-            if path.exists() {
-                wasm_path = Some(path);
-                break;
-            }
-        }
-
-        if let Some(path) = wasm_path {
-            let db_path = env::var("SKY_MOON_SCOPE_DB_PATH")
-                .unwrap_or_else(|_| "sky_moon_scope_metrics.db".to_string());
-            let webhook_url = env::var("SKY_MOON_SCOPE_ALERT_WEBHOOK_URL").ok();
-            let simulation_service = SimulationService::new(db_path, webhook_url)
-                .expect("initialize simulation service");
-            if let Err(e) = benchmarks::run_token_benchmark(path, &simulation_service).await {
-                tracing::error!("Benchmark failed: {}", e);
-            }
-        } else {
-            tracing::error!(
-                "Could not find soroban_token_contract.wasm. Build the contract first."
-            );
-        }
-
-        return;
-    }
-
-    // ── CLI: merkle subcommand ──────────────────────────────────────────
-    if args.len() > 1 && args[1] == "merkle" {
-        if args.len() < 4 {
-            eprintln!("Usage: sky-moon-scope-core merkle <build|proof> <args>");
-            eprintln!("Commands:");
-            eprintln!("  build <leaf1> <leaf2> ...            Build a Merkle tree and print the root hash");
-            eprintln!("  proof <leaf_index> <leaf1> <leaf2> ... Generate a Merkle proof for the given leaf index");
-            std::process::exit(1);
-        }
-
-        let command = &args[2];
-        match command.as_str() {
-            "build" => {
-                if args.len() < 4 {
-                    eprintln!("Usage: sky-moon-scope-core merkle build <leaf1> <leaf2> ...");
-                    std::process::exit(1);
-                }
-                let leaves: Vec<Vec<u8>> = args[3..]
-                    .iter()
-                    .map(|arg| arg.as_bytes().to_vec())
-                    .collect();
-                let mut tree = merkle_tree::MerkleTree::new(32);
-                match tree.build(leaves) {
-                    Ok(()) => println!("{}", tree.get_root_hex()),
-                    Err(err) => {
-                        eprintln!("Error building Merkle tree: {}", err);
-                        std::process::exit(1);
-                    }
-                }
-            }
-            "proof" => {
-                if args.len() < 5 {
-                    eprintln!(
-                        "Usage: sky-moon-scope-core merkle proof <leaf_index> <leaf1> <leaf2> ..."
-                    );
-                    std::process::exit(1);
-                }
-                let leaf_index = match args[3].parse::<usize>() {
-                    Ok(index) => index,
-                    Err(_) => {
-                        eprintln!("Leaf index must be a non-negative integer.");
-                        std::process::exit(1);
-                    }
-                };
-                let leaves: Vec<Vec<u8>> = args[4..]
-                    .iter()
-                    .map(|arg| arg.as_bytes().to_vec())
-                    .collect();
-                let mut tree = merkle_tree::MerkleTree::new(32);
-                if let Err(err) = tree.build(leaves) {
-                    eprintln!("Error building Merkle tree: {}", err);
-                    std::process::exit(1);
-                }
-                let proof = match tree.generate_proof(leaf_index) {
-                    Ok(proof) => proof,
-                    Err(err) => {
-                        eprintln!("Error generating Merkle proof: {}", err);
-                        std::process::exit(1);
-                    }
-                };
-                let output = serde_json::json!({
-                    "root": tree.get_root_hex(),
-                    "leaf_index": leaf_index,
-                    "leaf_count": tree.leaf_count(),
-                    "proof": proof,
-                });
-                println!("{}", serde_json::to_string_pretty(&output).unwrap());
-            }
-            unknown => {
-                eprintln!("Unknown merkle command: {}", unknown);
-                eprintln!("Available commands: build, proof");
-                std::process::exit(1);
-            }
-        }
-
-        return;
-    }
-
-    // Default Web Server
-    println!("Sky Moon Scope CLI Initialized. Run with 'benchmark' argument to profile token contract.");
-
-    // ── CLI: compare subcommand ──────────────────────────────────────────
-    if args.len() > 1 && args[1] == "compare" {
-        if args.len() < 4 {
-            eprintln!("Usage: sky-moon-scope-core compare <current.wasm> <base.wasm>");
-            eprintln!("\nCompare two WASM contract versions and detect resource regressions.");
-            eprintln!("\nArguments:");
-            eprintln!("  <current.wasm>  Path to the new (current) version WASM file");
-            eprintln!("  <base.wasm>     Path to the reference (base) version WASM file");
-            std::process::exit(1);
-        }
-
-        let current_path = PathBuf::from(&args[2]);
-        let base_path = PathBuf::from(&args[3]);
-
-        if !current_path.exists() {
-            eprintln!(
-                "Error: Current WASM file not found: {}",
-                current_path.display()
-            );
-            std::process::exit(1);
-        }
-        if !base_path.exists() {
-            eprintln!("Error: Base WASM file not found: {}", base_path.display());
-            std::process::exit(1);
-        }
-
-        let providers = build_providers(&config);
-        let registry = rpc_provider::ProviderRegistry::new(providers);
-        let engine = SimulationEngine::with_registry(std::sync::Arc::clone(&registry));
-
-        let compare_mode = comparison::CompareMode::LocalVsLocal {
-            current_wasm: current_path,
-            base_wasm: base_path,
-        };
-
-        match comparison::run_comparison(&engine, compare_mode).await {
-            Ok(report) => {
-                comparison::print_report(&report);
-            }
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                std::process::exit(1);
-            }
-        }
-
-        return;
-    }
-
-    // ── CLI: export subcommand ──────────────────────────────────────────
-    if args.len() > 1 && args[1] == "export" {
-        if args.len() < 6 {
-            eprintln!(
-                "Usage: sky-moon-scope-core export <contract_id> <function> <args_json> <output_file>"
-            );
-            eprintln!("\nSimulate a transaction and export the touched state to a JSON file.");
-            std::process::exit(1);
-        }
-
-        let contract_id = &args[2];
-        let function = &args[3];
-        let args_json = &args[4];
-        let output_file = &args[5];
-
-        let parsed_args: Vec<String> = serde_json::from_str(args_json).unwrap_or_default();
-
-        let providers = build_providers(&config);
-        let registry = rpc_provider::ProviderRegistry::new(providers);
-        let engine = SimulationEngine::with_registry(std::sync::Arc::clone(&registry));
-
-        match engine
-            .simulate_from_contract_id(contract_id, function, parsed_args, None, None, None)
-            .await
-        {
-            Ok(result) => {
-                if let Some(snapshot) = result.state_snapshot {
-                    let json = serde_json::to_string_pretty(&snapshot).unwrap();
-                    if let Err(e) = std::fs::write(output_file, json) {
-                        eprintln!("Error: Failed to write snapshot to {}: {}", output_file, e);
-                        std::process::exit(1);
-                    }
-                    println!("State snapshot exported to {}", output_file);
-                } else {
-                    eprintln!("Error: No state snapshot generated.");
-                    std::process::exit(1);
-                }
-            }
-            Err(e) => {
-                eprintln!("Error: Simulation failed: {}", e);
-                std::process::exit(1);
-            }
-        }
-
-        return;
-    }
-
-    // ── CLI: restore subcommand ──────────────────────────────────────────
-    if args.len() > 1 && args[1] == "restore" {
-        if args.len() < 6 {
-            eprintln!("Usage: sky-moon-scope-core restore <snapshot_file> <contract_id> <function> <args_json>");
-            eprintln!("\nRestore state from a JSON file and run a simulation.");
-            std::process::exit(1);
-        }
-
-        let snapshot_file = &args[2];
-        let contract_id = &args[3];
-        let function = &args[4];
-        let args_json = &args[5];
-
-        let snapshot_json =
-            std::fs::read_to_string(snapshot_file).expect("Failed to read snapshot file");
-        let snapshot: crate::simulation::SimulationStateSnapshot =
-            serde_json::from_str(&snapshot_json).expect("Failed to parse snapshot JSON");
-
-        let parsed_args: Vec<String> = serde_json::from_str(args_json).unwrap_or_default();
-
-        let providers = build_providers(&config);
-        let registry = rpc_provider::ProviderRegistry::new(providers);
-        let engine = SimulationEngine::with_registry(std::sync::Arc::clone(&registry));
-
-        match engine
-            .simulate_from_contract_id(
-                contract_id,
-                function,
-                parsed_args,
-                Some(snapshot.ledger_entries),
-                None,
-                None,
-            )
-            .await
-        {
-            Ok(result) => {
-                println!("Simulation successful with restored state.");
-                println!("Resources: {:?}", result.resources);
-                if let Some(deps) = result.state_dependency {
-                    println!("State dependencies: {} entries", deps.len());
-                }
-            }
-            Err(e) => {
-                eprintln!("Error: Simulation failed: {}", e);
-                std::process::exit(1);
-            }
-        }
-
-        return;
-    }
-
-    // ── CLI: reindex subcommand ──────────────────────────────────────────
-    if args.len() > 1 && args[1] == "reindex" {
-        // Parse --start-ledger and --end-ledger flags
-        let mut start_ledger: Option<u64> = None;
-        let mut end_ledger: Option<u64> = None;
-        let mut i = 2;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--start-ledger" if i + 1 < args.len() => {
-                    start_ledger = args[i + 1].parse::<u64>().ok();
-                    i += 2;
-                }
-                "--end-ledger" if i + 1 < args.len() => {
-                    end_ledger = args[i + 1].parse::<u64>().ok();
-                    i += 2;
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-
-        let (start, end) = match (start_ledger, end_ledger) {
-            (Some(s), Some(e)) if s <= e => (s, e),
-            _ => {
-                eprintln!(
-                    "Usage: sky-moon-scope-cli reindex --start-ledger <N> --end-ledger <M>"
-                );
-                eprintln!("\nRe-fetch and re-process ledger fee data for the given ledger range.");
-                eprintln!("\nArguments:");
-                eprintln!("  --start-ledger <N>  First ledger sequence to re-index (inclusive)");
-                eprintln!("  --end-ledger   <M>  Last ledger sequence to re-index (inclusive)");
-                std::process::exit(1);
-            }
-        };
-
-        tracing::info!(
-            start_ledger = start,
-            end_ledger = end,
-            "Starting historical ledger re-indexing"
-        );
-
-        let db_pool = sqlx::SqlitePool::connect(&config.database_url)
-            .await
-            .expect("Failed to connect to database");
-
-        sqlx::migrate!()
-            .run(&db_pool)
-            .await
-            .expect("Failed to run database migrations");
-
-        let fee_store = Arc::new(FeeStore::new(db_pool));
-        let providers = build_providers(&config);
-        let registry = Arc::new(ProviderRegistry::new(providers));
-
-        let collector_config = FeeCollectorConfig {
-            collection_interval_secs: 5,
-            batch_size: 50,
-            request_timeout: std::time::Duration::from_secs(30),
-        };
-
-        let collector = Arc::new(FeeCollector::new(
-            Arc::clone(&registry),
-            Arc::clone(&fee_store),
-            collector_config,
-        ));
-
-        let total = end - start + 1;
-        let mut processed: u64 = 0;
-        let mut errors: u64 = 0;
-
-        for seq in start..=end {
-            match collector.fetch_and_store_ledger(seq).await {
-                Ok(()) => {
-                    processed += 1;
-                    if processed % 100 == 0 || processed == total {
-                        tracing::info!(
-                            processed = processed,
-                            total = total,
-                            errors = errors,
-                            "Re-indexing progress"
-                        );
-                    }
-                }
-                Err(e) => {
-                    errors += 1;
-                    tracing::warn!(
-                        ledger = seq,
-                        error = %e,
-                        "Failed to re-index ledger, skipping"
-                    );
-                }
-            }
-        }
-
-        println!(
-            "Re-indexing complete. Processed: {processed}/{total}, Errors: {errors}"
-        );
-
-        return;
-    }
-
-    tracing::info!("Starting Sky Moon Scope API Server...");
-
-    let auth_state = Arc::new(auth::AuthState::new(
-        config.jwt_private_key.clone(),
-        None,
-        config.network_passphrase.clone(),
-        config.emergency_verification_paused,
-    ));
-    tracing::info!(
-        "SEP-10 server account: {}",
-        auth_state.server_stellar_address()
-    );
-    // Broadcast channel used to stop all background worker loops on process exit.
-    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
-    let mut worker_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-
-    // ── Multi-node RPC setup ────────────────────────────────────────────
-    let providers = build_providers(&config);
-    let provider_names: Vec<&str> = providers.iter().map(|p| p.name.as_str()).collect();
-    tracing::info!(providers = ?provider_names, "RPC provider pool");
-
-    let registry = ProviderRegistry::new_with_config(providers, build_registry_config(&config));
-    tracing::info!(
-        instance_id = registry.instance_id(),
-        public_url = ?registry.public_base_url(),
-        "Provider registry initialized"
-    );
-
-    // Spawn background health checker.
-    let health_interval = std::time::Duration::from_secs(config.health_check_interval_secs);
-    worker_handles.push(registry.spawn_health_checker(health_interval, shutdown_tx.subscribe()));
-    tracing::info!(
-        interval_secs = config.health_check_interval_secs,
-        "Background RPC health checker started"
-    );
-
-    let gossip_interval = std::time::Duration::from_secs(config.gossip_interval_secs);
-    worker_handles.push(registry.spawn_gossip_task(gossip_interval, shutdown_tx.subscribe()));
-    tracing::info!(
-        interval_secs = config.gossip_interval_secs,
-        "Provider gossip sync started"
-    );
-
-    let simulation_timeout = std::time::Duration::from_secs(config.simulation_timeout_secs);
-    let simulation_mode = SimulationMode::from_config(&config.simulation_mode)
-        .expect("Invalid simulation mode configuration");
-    tracing::info!(
-        timeout_secs = config.simulation_timeout_secs,
-        "Simulation timeout configured"
-    );
-    tracing::info!(mode = ?simulation_mode, "Simulation mode configured");
-
-    // Initialize the dedicated event worker pool
-    let event_pool = Arc::new(EventWorkerPool::new(config.event_worker_threads)
-        .expect("Failed to build event worker pool"));
-    tracing::info!("Dedicated event worker pool initialized with {} threads", config.event_worker_threads);
-
-    // ── Fee Market Setup ────────────────────────────────────────────────
-    let database_url = &config.database_url;
-    tracing::info!(database_url = %database_url, "Initializing database");
-
-    let db_pool = sqlx::SqlitePool::connect(database_url)
-        .await
-        .expect("Failed to connect to database");
-
-    // Run migrations
-    sqlx::migrate!()
-        .run(&db_pool)
-        .await
-        .expect("Failed to run database migrations");
-
-    tracing::info!("Database migrations completed");
-
-    let metrics = Arc::new(AppMetrics::new().expect("Failed to initialize Prometheus metrics"));
-
-    let fee_store = Arc::new(FeeStore::new(db_pool.clone()));
-    let fee_analytics_engine = FeeAnalyticsEngine::new();
-    let job_queue_config = JobQueueConfig {
-        job_timeout_secs: config.job_timeout_secs,
-        max_concurrent_jobs: config.max_concurrent_jobs,
-        ..JobQueueConfig::default()
-    };
-    let job_queue = JobQueue::new(database_url, &config.redis_url, job_queue_config.clone())
-        .await
-        .expect("Failed to initialize job queue");
-    // ── WebSocket event bus (#565: configurable bounded channel) ───────
-    let simulation_bus = SimulationBus::with_capacity(config.event_bus_capacity);
-
-    // Spawn background cleanup task
-    job_queue.spawn_cleanup_task();
-
-    let job_worker = JobWorker::new(
-        job_queue.clone(),
-        SimulationEngine::with_registry_and_timeout_and_mode(
-            Arc::clone(&registry),
-            simulation_timeout,
-            simulation_mode,
-        ),
-        InsightsEngine::new(),
-        job_queue_config,
-    )
-    .with_bus(Arc::clone(&simulation_bus));
-
-    let bus_worker_shutdown = shutdown_tx.subscribe();
-    worker_handles.push(tokio::spawn(async move {
-        job_worker.run(bus_worker_shutdown).await;
-    }));
-
-    // ── Distributed Job Queue Setup ─────────────────────────────────────
-    let job_config = JobQueueConfig {
-        job_timeout_secs: config.job_timeout_secs,
-        max_concurrent_jobs: config.max_concurrent_jobs,
-        ..Default::default()
-    };
-
-    let job_queue = JobQueue::new(&config.database_url, &config.redis_url, job_config.clone())
-        .await
-        .expect("Failed to initialize JobQueue");
-
-    // Spawn background cleanup task
-    worker_handles.push(job_queue.spawn_cleanup_task(shutdown_tx.subscribe()));
-
-    // Periodically sample Redis job-queue depth into the `job_queue_depth` gauge.
-    let depth_queue = job_queue.clone();
-    let depth_metrics = Arc::clone(&metrics);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
-        loop {
-            interval.tick().await;
-            match depth_queue.queue_depth().await {
-                Ok(depth) => {
-                    depth_metrics
-                        .job_queue_depth
-                        .with_label_values(&["jobs"])
-                        .set(depth as f64);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "Failed to sample job queue depth");
-                }
-            }
-        }
-    });
-
-    // Spawn worker
-    let worker = JobWorker::new(
-        job_queue.clone(),
-        SimulationEngine::with_registry_and_timeout(Arc::clone(&registry), simulation_timeout),
-        InsightsEngine::new(),
-        job_config,
-    );
-
-    let worker_shutdown = shutdown_tx.subscribe();
-    worker_handles.push(tokio::spawn(async move {
-        worker.run(worker_shutdown).await;
-    }));
-
-    tracing::info!("Job queue and worker started (Redis backend)");
-
-    // Start background fee collector if enabled
-    if config.fee_analysis_enabled {
-        let collector_config = FeeCollectorConfig {
-            collection_interval_secs: config.fee_collection_interval_secs,
-            batch_size: 10,
-            request_timeout: std::time::Duration::from_secs(10),
-        };
-
-        let leader_redis_client = redis::Client::open(config.redis_url.as_str())
-            .expect("Failed to create Redis client for leader lock");
-        let leader_lock = Arc::new(leader_lock::RedisLeaderLock::new(
-            leader_redis_client,
-            "sky-moon-scope:leader:fee_collector",
-            std::time::Duration::from_secs(config.fee_collection_interval_secs.max(1) * 3),
-        ));
-
-        let collector = Arc::new(FeeCollector::new(
-            Arc::clone(&registry),
-            Arc::clone(&fee_store),
-            collector_config,
-            Arc::clone(&metrics),
-            leader_lock,
-        ));
-
-        let fee_shutdown = shutdown_tx.subscribe();
-        worker_handles.push(tokio::spawn(async move {
-            collector.run_collection_loop(fee_shutdown).await;
-        }));
-
-        tracing::info!(
-            interval_secs = config.fee_collection_interval_secs,
-            "Fee market collector started"
-        );
-
-        // Schedule periodic cleanup of old fee data
-        let cleanup_store = Arc::clone(&fee_store);
-        let retention_days = config.fee_retention_days;
-        let mut retention_shutdown = shutdown_tx.subscribe();
-        worker_handles.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600)); // Every hour
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = retention_shutdown.recv() => {
-                        tracing::info!("Fee retention cleanup task shutting down");
-                        break;
-                    }
-                    _ = interval.tick() => {
-                        tokio::select! {
-                            biased;
-                            _ = retention_shutdown.recv() => {
-                                tracing::info!("Fee retention cleanup task shutting down");
-                                break;
-                            }
-                            result = cleanup_store.cleanup_old_samples(retention_days as i32) => {
-                                if let Err(e) = result {
-                                    tracing::error!(error = %e, "Failed to cleanup old fee samples");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }));
-    } else {
-        tracing::info!("Fee market analysis is disabled");
-    }
-
-    // ── Persistent Cache Setup (L2) ─────────────────────────────────────
-    let sled_db = sled::open("sky_moon_scope_cache").expect("Failed to open sled database");
-    let simulation_cache =
-        SimulationCache::new_with_max_cache_size_mb(&sled_db, config.max_cache_size_mb);
-    let contract_cache = Arc::new(ContractCache::new(&sled_db));
-
-    let app_metrics = Arc::new(
-        AppMetrics::new().expect("Failed to initialize Prometheus metrics"),
-    );
-
-    let app_state = Arc::new(AppState {
-        engine: SimulationEngine::with_registry_and_cache(
-            Arc::clone(&registry),
-            Arc::clone(&contract_cache),
-        ),
-        provider_registry: Arc::clone(&registry),
-        cache: simulation_cache,
-        insights_engine: InsightsEngine::new(),
-        gas_golfing_analyzer: GasGolfingAnalyzer::new(),
-        simulation_timeout,
-        job_queue,
-        event_worker_pool: Arc::clone(&event_pool),
-        fee_analytics_engine,
-        fee_store,
-        metrics: Arc::clone(&app_metrics),
-        metrics,
-        simulation_bus,
-        network_passphrase: config.network_passphrase.clone(),
-    });
-
-    // ── Issue #592: System Resource Alarm Monitor ────────────────────────
-    //
-    // Spawn an internal tokio task that periodically samples host CPU
-    // and RAM usage, logs warnings, and POSTs to the alarm webhook
-    // when either metric exceeds the configured threshold. Uses edge-
-    // triggered hysteresis so a sustained saturation produces exactly
-    // one breach notification (plus a recovery notification when the
-    // resource drops back below threshold).
-    //
-    // Issue #24: the edge trigger fires on *every* crossing, so a resource
-    // flapping around the threshold would alert once per sample. The
-    // deduplication window (config: `alarm_dedup_window_secs`) caps that at
-    // one alert per resource per window.
-    let alarm_config = crate::sys_alarms::SysAlarmConfig::from_env()
-        .with_dedup_window_secs(config.alarm_dedup_window_secs);
-    let alarm_monitor = crate::sys_alarms::SysAlarmMonitor::new(alarm_config)
-        .with_metrics(Arc::clone(&app_metrics));
-    if let Some(_alarm_handle) = alarm_monitor.spawn() {
-        tracing::info!(
-            alarm_dedup_window_secs = config.alarm_dedup_window_secs,
-            "System resource alarm monitor spawned (issue #592)"
-        );
-    }
-    // Clone the bus Arc before app_state is moved into the router, so the gRPC
-    // server can subscribe to the same broadcast channel.
-    let grpc_port: u16 = env::var("GRPC_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(50051);
-    let grpc_addr: std::net::SocketAddr = format!("0.0.0.0:{}", grpc_port)
-        .parse()
-        .expect("Invalid gRPC bind address");
-    let grpc_bus = Arc::clone(&app_state.simulation_bus);
-    // ── GraphQL query layer (Issue #579) ─────────────────────────────────
-    // Assembles contract execution history and token metadata in a single
-    // query instead of multiple REST round-trips.
-    let graphql_schema =
-        graphql::build_schema(app_state.job_queue.clone(), app_state.engine.clone());
-
-    let cors = CorsLayer::new().allow_origin(Any);
-    let cors = Sky Moon Scope_core::cors::build_cors_layer(&config.cors_allowed_origins);
-    let cors = {
-        let raw = config.allowed_origins.trim().to_string();
-        if raw.is_empty() {
-            // No restriction configured: allow all origins.
-            CorsLayer::new().allow_origin(Any)
-        } else {
-            // Parse comma-separated origins and allow only those.
-            use axum::http::HeaderValue;
-            let origins: Vec<HeaderValue> = raw
-                .split(',')
-                .filter_map(|s| s.trim().parse::<HeaderValue>().ok())
-                .collect();
-            CorsLayer::new().allow_origin(origins)
-    };
-
-    let protected = Router::new()
-        .route("/analyze", post(analyze))
-        .route("/analyze/wasm", post(analyze_wasm))
-        .route("/analyze/wasm/branches", post(analyze_wasm_branches))
-        .route("/analyze/optimize-limits", post(optimize_limits))
-        .route("/analyze/compare", post(compare_handler))
-        .route("/analyze/gas-golfing", post(analyze_gas_golfing))
-        .route_layer(middleware::from_fn(auth::auth_middleware));
-
-    let app = Router::new()
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
-        .route(
-            "/",
-            get(|| async {
-                "Hello from Sky Moon Scope! Usage: cargo run -p sky-moon-scope-core -- benchmark"
-            }),
-        )
-        .route("/health", get(health_check))
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics_handler))
-        .route("/api/v1/contracts/batch-state", post(batch_contract_state))
-        .route("/auth/challenge", post(auth::challenge_handler))
-        .route("/auth/verify", post(auth::verify_handler))
-        .route("/auth/emergency-pause", post(auth::emergency_pause_handler))
-        .route("/auth/jwks", get(auth::jwks_handler))
-        // Fee market routes (public access)
-        .route("/fees/recommend", get(fee_recommend))
-        .route("/fees/history", get(fee_history))
-        .route("/fees/analytics", get(fee_analytics))
-        // WebSocket streaming (Issue #105) authenticates during the upgrade.
-        .route("/ws/jobs/:job_id", get(ws::ws_handler))
-        // Inbound webhooks signature validation (Issue #582)
-        .route("/api/v1/webhooks/incoming", post(incoming_webhook))
-        .merge(protected)
-        .layer(Extension(auth_state))
-        .layer(Extension(webhook_validation::InboundWebhookSecret(Arc::new(
-            config.inbound_webhook_secret.clone(),
-        ))))
-        .layer(Extension(webhook_validation::InboundWebhookNonceCache::default()))
-        // GraphQL contract execution history + token metadata query layer.
-        .route(
-            "/graphql",
-            get(graphql::graphql_playground).post(graphql::graphql_handler),
-        )
-        .layer(Extension(graphql_schema))
-        .layer(cors)
-        .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
-        // ── Error sanitization middleware (#error-security) ─────────────────
-        // Replaces 5xx error details with opaque messages while logging
-        // full Debug details server-side to prevent information leakage.
-        .layer(middleware::from_fn(error_middleware::error_sanitization_middleware))
-        // ── x-request-id (#572) ───────────────────────────────────────
-        // Assigns a UUID to every inbound request under the `x-request-id`
-        // header and propagates it to outbound responses so clients can
-        // correlate log lines with specific requests.
-        .layer(PropagateRequestIdLayer::x_request_id())
-        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .with_state(app_state); // ← thread AppState through all handlers
-
-    let bind_addr = format!("0.0.0.0:{}", config.server_port);
-    let listener = tokio::net::TcpListener::bind(&bind_addr)
-        .await
-        .expect("Failed to bind to address");
-
-    tracing::info!(
-        "Server listening on http://{}",
-        listener.local_addr().unwrap()
-    );
-    tracing::info!(
-        "Swagger UI available at http://{}/swagger-ui",
-        listener.local_addr().unwrap()
-    );
-
-    // ── Graceful shutdown (#573: SIGTERM / SIGINT) ────────────────────
-    // ── Spawn gRPC server on its dedicated port ──────────────────────────
-    // TLS is enabled automatically when GRPC_TLS_CERT / GRPC_TLS_KEY are set
-    // (Issue #918).
-    tokio::spawn(async move {
-        grpc::serve_with_tls_from_env(grpc_addr, grpc_bus).await;
-    });
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))
-        .await
-        .expect("Server failed to start");
-
-    // After the HTTP server stops, wait for all background worker loops to exit.
-    tracing::info!(
-        workers = worker_handles.len(),
-        "Waiting for background workers to shut down"
-    );
-    join_worker_handles(worker_handles).await;
-    tracing::info!("All background workers stopped");
+>>>> REPLACE
+
+async fn incoming_webhook(
+    ValidatedWebhook(body): ValidatedWebhook,
+) -> impl IntoResponse {
+    tracing::info!("Received authenticated inbound webhook of length {}", body.len());
+    StatusCode::OK
 }
-
-/// Wait for Ctrl+C / SIGTERM, then broadcast shutdown to all worker loops.
-async fn shutdown_signal(shutdown_tx: tokio::sync::broadcast::Sender<()>) {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .expect("failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        .with_graceful_shutdown(shutdown_signal())
-
-    tracing::info!("Server shut down gracefully.");
-
-/// Waits for SIGTERM (Unix) or Ctrl-C (all platforms) and resolves once either
-/// signal is received, allowing axum to finish in-flight requests before exit.
-async fn shutdown_signal() {
-    let sigterm = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
-
-    tracing::info!("Shutdown signal received; notifying background workers");
-    let _ = shutdown_tx.send(());
-
-/// Await every worker handle, aborting any that hang past a short grace period.
-async fn join_worker_handles(handles: Vec<tokio::task::JoinHandle<()>>) {
-    const WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-    for handle in handles {
-        let abort = handle.abort_handle();
-        match tokio::time::timeout(WORKER_JOIN_TIMEOUT, handle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if e.is_cancelled() => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "Background worker exited with join error"),
-            Err(_) => {
-                abort.abort();
-                tracing::warn!(
-                    "Background worker did not exit within {:?}; aborted",
-                    WORKER_JOIN_TIMEOUT
-                );
-    let sigterm = std::future::pending::<()>();
-
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Received SIGINT (Ctrl-C), shutting down…");
-        _ = sigterm => {
-            tracing::info!("Received SIGTERM, shutting down…");
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Integration Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(any())]
-mod tests {
-    use super::*;
-    use crate::simulation::{SimulationError, SorobanResources};
-
-    #[test]
-    fn batch_state_groups_entries_by_requested_contract() {
-        let requested = vec![
-            BatchStateItem {
-                contract_id: "CA".to_string(),
-                key_paths: vec!["key-a".to_string()],
-            },
-            BatchStateItem {
-                contract_id: "CB".to_string(),
-                key_paths: vec!["key-b".to_string()],
-            },
-        ];
-        let entries = vec![
-            serde_json::json!({"key": "key-b", "xdr": "value-b"}),
-            serde_json::json!({"key": "key-a", "xdr": "value-a"}),
-        ];
-
-        let response = group_batch_entries(&requested, &entries);
-        assert_eq!(response.contracts.len(), 2);
-        assert_eq!(response.contracts[0].contract_id, "CA");
-        assert_eq!(response.contracts[0].entries[0]["xdr"], "value-a");
-        assert_eq!(response.contracts[1].entries[0]["xdr"], "value-b");
-    }
-
-    #[test]
-    fn test_error_mapping_node_error() {
-        let sim_err = SimulationError::NodeError("Invalid contract ID".to_string());
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::BadRequest(msg) => {
-                assert!(msg.contains("Invalid contract ID"));
-            }
-            _ => panic!("Expected BadRequest, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_error_mapping_invalid_contract() {
-        let sim_err = SimulationError::InvalidContract("Contract not found".to_string());
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::BadRequest(msg) => {
-                assert!(msg.contains("Contract not found"));
-            }
-            _ => panic!("Expected BadRequest, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_error_mapping_timeout() {
-        let sim_err = SimulationError::NodeTimeout;
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::Internal(msg) => {
-                assert!(msg.contains("timed out"));
-            }
-            _ => panic!("Expected Internal, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_error_mapping_rpc_request_failed() {
-        let sim_err = SimulationError::RpcRequestFailed("Connection refused".to_string());
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::Internal(msg) => {
-                assert!(msg.contains("Connection refused"));
-            }
-            _ => panic!("Expected Internal, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_error_mapping_network_error() {
-        // Create a mock reqwest error (we can't easily create one, so test via RpcRequestFailed)
-        let sim_err = SimulationError::RpcRequestFailed("Network unreachable".to_string());
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::Internal(msg) => {
-                assert!(msg.contains("Network unreachable"));
-            }
-            _ => panic!("Expected Internal, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_resource_report_includes_cost_stroops() {
-        let sim_result = SimulationResult {
-            resources: SorobanResources {
-                cpu_instructions: 1000000,
-                ram_bytes: 2048,
-                ledger_read_bytes: 512,
-                ledger_write_bytes: 256,
-                transaction_size_bytes: 1024,
-            },
-            transaction_hash: None,
-            latest_ledger: 12345,
-            cost_stroops: 5000,
-            state_dependency: None,
-            ttl_analysis: None,
-            transaction_data: "AAA".to_string(),
-            call_graph: None,
-            state_snapshot: None,
-            protocol_version: 0,
-        };
-
-        let insights_engine = InsightsEngine::new();
-        let report = to_report(&sim_result, &insights_engine, None);
-
-        assert_eq!(report.cost_stroops, 5000);
-        assert_eq!(report.cpu_instructions, 1000000);
-        assert_eq!(report.ram_bytes, 2048);
-        assert_eq!(report.ledger_read_bytes, 512);
-        assert_eq!(report.ledger_write_bytes, 256);
-        assert_eq!(report.transaction_size_bytes, 1024);
-    }
-
-    #[test]
-    fn test_app_config_default_simulation_timeout() {
-        // Verify the default timeout function returns 30 seconds
-        assert_eq!(default_simulation_timeout_secs(), 30);
-    }
-
-    #[test]
-    fn test_app_config_default_simulation_mode() {
-        assert_eq!(default_simulation_mode(), "failover");
-    }
-
-    #[test]
-    fn test_simulation_engine_timeout_configurable() {
-        use std::time::Duration;
-
-        // Create a mock registry (we can't easily create one without mocking)
-        // Instead, test that the SimulationEngine has timeout methods
-        let engine = SimulationEngine::new("https://test.com".to_string());
-
-        // Default should be 30 seconds
-        assert_eq!(engine.timeout(), Duration::from_secs(30));
-    }
-    // ── API integration tests for /analyze/wasm/profile ──────────────────────
-
-    /// Build a minimal valid WASM module with one exported function `add` that
-    /// returns i32 (i32.const 42; end). Mirrors the helper in simulation.rs.
-    fn minimal_wasm_bytes() -> Vec<u8> {
-        use wasm_encoder::{
-            CodeSection, ExportKind, ExportSection, Function, FunctionSection, Module, TypeSection,
-            ValType,
-        };
-        let mut module = Module::new();
-        let mut types = TypeSection::new();
-        types.ty().function([], [ValType::I32]);
-        module.section(&types);
-        let mut functions = FunctionSection::new();
-        functions.function(0);
-        module.section(&functions);
-        let mut exports = ExportSection::new();
-        exports.export("add", ExportKind::Func, 0);
-        module.section(&exports);
-        let mut codes = CodeSection::new();
-        let mut f = Function::new(vec![]);
-        f.instruction(&wasm_encoder::Instruction::I32Const(42));
-        f.instruction(&wasm_encoder::Instruction::End);
-        codes.function(&f);
-        module.section(&codes);
-        module.finish()
-    }
-
-    fn build_test_app() -> Router {
+/// `/health/leader` — reports leader-lock status including degraded state and
+/// the last Redis error (issue #506).
+async fn leader_health(
+    Extension(state): Extension<LeaderLockHealthState>,
+) -> impl IntoResponse {
+    fn build_metrics_test_app(config: MetricsAuthConfig) -> Router {
         use std::sync::Arc;
-        let event_pool = Arc::new(EventWorkerPool::new(4).unwrap());
         let app_state = Arc::new(AppState {
             engine: SimulationEngine::new("https://test.example.com".to_string()),
             provider_registry: Arc::new(ProviderRegistry::new(Default::default())),
@@ -3192,29 +2551,153 @@ mod tests {
             gas_golfing_analyzer: GasGolfingAnalyzer::new(),
             simulation_timeout: std::time::Duration::from_secs(30),
             job_queue: JobQueue::new(10),
-            event_worker_pool: Arc::clone(&event_pool),
+            event_worker_pool: Arc::new(EventWorkerPool::new(4).unwrap()),
             fee_analytics_engine: FeeAnalyticsEngine::new(),
             fee_store: Arc::new(FeeStore::new()),
             metrics: Arc::new(AppMetrics::new().unwrap()),
             simulation_bus: Arc::new(SimulationBus::new(100)),
             network_passphrase: "Test SDF Network ; September 2015".to_string(),
         });
-        let auth_state = Arc::new(auth::AuthState::new(
-            "test-secret".to_string(),
-            None,
-            "Test SDF Network ; September 2015".to_string(),
-        ));
-        let protected = Router::new()
-            .route("/analyze/wasm/profile", post(analyze_wasm_profile))
-            .route_layer(middleware::from_fn(auth::auth_middleware));
-        let webhook_secret = Arc::new("a-secret-that-is-at-least-thirty-two-bytes".to_string());
         Router::new()
-            .route("/api/v1/webhooks/incoming", post(incoming_webhook))
-            .merge(protected)
-            .layer(Extension(auth_state))
-            .layer(Extension(webhook_validation::InboundWebhookSecret(webhook_secret)))
-            .layer(Extension(webhook_validation::InboundWebhookNonceCache::default()))
+            .route("/metrics", get(metrics_handler))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::new(config),
+                metrics_auth_middleware,
+            ))
+            .layer(middleware::from_fn(request_id_middleware))
             .with_state(app_state)
+    }
+
+    #[tokio::test]
+    async fn test_metrics_requires_auth_returns_401() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_valid_bearer_returns_200() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_wrong_bearer_returns_401() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_allowlisted_ip_returns_200() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec!["10.0.0.5".to_string()],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("x-forwarded-for", "10.0.0.5")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_request_id_middleware_sets_response_header() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rid = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id response header should be present");
+        assert!(uuid::Uuid::parse_str(rid).is_ok(), "request_id should be a UUID");
+    }
+
+    #[tokio::test]
+    async fn test_request_id_middleware_honors_incoming_header() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .header("x-request-id", "incoming-request-id-123")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("incoming-request-id-123")
+        );
     }
 
     fn make_jwt(secret: &str) -> String {
@@ -3335,6 +2818,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_openapi_json_route_serves_spec() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = Router::new().route("/openapi.json", get(openapi_json));
+        let req = Request::builder()
+            .method("GET")
+            .uri("/openapi.json")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(spec["openapi"].as_str().unwrap_or_default().split('.').next(), Some("3"));
+        assert!(spec["paths"].get("/analyze/wasm/profile").is_some());
+        assert!(spec["paths"].get("/fees/recommend").is_some());
+        assert!(spec["paths"].get("/api/v1/contracts/batch-state").is_some());
+    }
+
+    #[tokio::test]
     async fn test_profile_endpoint_no_jwt_returns_401() {
         use axum::body::Body;
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -3357,6 +2865,121 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
+
+    // ── FeeMode unit tests ────────────────────────────────────────────────────
+
+    /// to_report propagates cost_stroops from the SimulationResult unchanged
+    /// when fee_override_active=false (the default simulated path).
+    #[test]
+    fn test_to_report_no_fee_override_preserves_simulated_cost() {
+        let sim_result = SimulationResult {
+            resources: SorobanResources {
+                cpu_instructions: 500_000,
+                ram_bytes: 1_024,
+                ledger_read_bytes: 256,
+                ledger_write_bytes: 128,
+                transaction_size_bytes: 512,
+            },
+            transaction_hash: None,
+            latest_ledger: 100,
+            cost_stroops: 9_999,
+            state_dependency: None,
+            ttl_analysis: None,
+            transaction_data: "AAA".to_string(),
+            call_graph: None,
+            state_snapshot: None,
+            protocol_version: 20,
+        };
+
+        let insights_engine = InsightsEngine::new();
+        let report = to_report(&sim_result, &insights_engine, None, false);
+
+        assert_eq!(report.cost_stroops, 9_999);
+        assert!(!report.fee_override_active, "fee_override_active should be false");
+    }
+
+    /// to_report sets fee_override_active=true when the caller passes true,
+    /// signalling that the cost_stroops was already replaced in the handler.
+    #[test]
+    fn test_to_report_with_fee_override_flag() {
+        let mut sim_result = SimulationResult {
+            resources: SorobanResources {
+                cpu_instructions: 1_000_000,
+                ram_bytes: 2_048,
+                ledger_read_bytes: 512,
+                ledger_write_bytes: 256,
+                transaction_size_bytes: 1_024,
+            },
+            transaction_hash: None,
+            latest_ledger: 200,
+            cost_stroops: 5_000, // simulated value
+            state_dependency: None,
+            ttl_analysis: None,
+            transaction_data: "AAA".to_string(),
+            call_graph: None,
+            state_snapshot: None,
+            protocol_version: 21,
+        };
+
+        // Simulate the override that the analyze() handler performs before calling to_report.
+        let custom_stroops: u64 = 12_345;
+        sim_result.cost_stroops = custom_stroops;
+
+        let insights_engine = InsightsEngine::new();
+        let report = to_report(&sim_result, &insights_engine, None, true);
+
+        assert_eq!(report.cost_stroops, custom_stroops);
+        assert!(report.fee_override_active, "fee_override_active should be true");
+    }
+
+    /// FeeMode::Simulated deserialises from JSON.
+    #[test]
+    fn test_fee_mode_simulated_deserializes() {
+        let json = r#"{"mode":"simulated"}"#;
+        let mode: FeeMode = serde_json::from_str(json).expect("should deserialise");
+        assert_eq!(mode, FeeMode::Simulated);
+    }
+
+    /// FeeMode::Custom with a cost_stroops field deserialises from JSON.
+    #[test]
+    fn test_fee_mode_custom_deserializes() {
+        let json = r#"{"mode":"custom","cost_stroops":7500}"#;
+        let mode: FeeMode = serde_json::from_str(json).expect("should deserialise");
+        assert_eq!(mode, FeeMode::Custom { cost_stroops: 7_500 });
+    }
+
+    /// AnalyzeRequest with fee_mode omitted deserialises correctly
+    /// (fee_mode defaults to None).
+    #[test]
+    fn test_analyze_request_fee_mode_defaults_to_none() {
+        let json = r#"{"contract_id":"CTEST","function_name":"hello"}"#;
+        let req: AnalyzeRequest = serde_json::from_str(json).expect("should deserialise");
+        assert!(req.fee_mode.is_none());
+    }
+
+    /// AnalyzeRequest with an explicit Custom fee_mode deserialises the value.
+    #[test]
+    fn test_analyze_request_fee_mode_custom_round_trips() {
+        let json = r#"{
+            "contract_id": "CTEST",
+            "function_name": "hello",
+            "fee_mode": {"mode": "custom", "cost_stroops": 99000}
+        }"#;
+        let req: AnalyzeRequest = serde_json::from_str(json).expect("should deserialise");
+        assert_eq!(req.fee_mode, Some(FeeMode::Custom { cost_stroops: 99_000 }));
+    }
+
+    /// AnalyzeRequest with FeeMode::Simulated deserialises correctly.
+    #[test]
+    fn test_analyze_request_fee_mode_simulated_round_trips() {
+        let json = r#"{
+            "contract_id": "CTEST",
+            "function_name": "hello",
+            "fee_mode": {"mode": "simulated"}
+        }"#;
+        let req: AnalyzeRequest = serde_json::from_str(json).expect("should deserialise");
+        assert_eq!(req.fee_mode, Some(FeeMode::Simulated));
+    }
 }
 
 async fn analyze_simulation(
@@ -3365,4 +2988,54 @@ async fn analyze_simulation(
 ) -> Result<Json<AnalysisResult>, AppError> {
     let result = simulation_service.record_and_analyze(metric).await?;
     Ok(Json(result))
+}
+
+/// Shared handle to the fee collector's leader lock for health reporting
+/// (issue #506). `None` when fee analysis is disabled or the lock could not
+/// be constructed.
+#[derive(Clone)]
+struct LeaderLockHealthState {
+    lock: Option<Arc<leader_lock::RedisLeaderLock>>,
+}
+
+/// Shared handle to the verified-contract register (issue #509).
+#[derive(Clone)]
+struct ContractRegisterState {
+    register: Arc<crate::contract_registry::ContractRegister>,
+}
+
+/// `/health/leader` — reports leader-lock status including degraded state and
+/// the last Redis error (issue #506).
+async fn leader_health(
+    Extension(state): Extension<LeaderLockHealthState>,
+) -> impl IntoResponse {
+    match state.lock {
+        None => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "disabled",
+                "degraded": false,
+                "leader": false,
+                "last_error": Value::Null,
+            })),
+        ),
+        Some(lock) => {
+            let health = lock.health();
+            let status = if health.degraded {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "status": if health.degraded { "degraded" } else { "ok" },
+                    "degraded": health.degraded,
+                    "leader": health.is_leader,
+                    "consecutive_failures": health.consecutive_failures,
+                    "last_error": health.last_error,
+                })),
+            )
+        }
+    }
 }

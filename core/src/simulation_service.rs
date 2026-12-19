@@ -1,19 +1,92 @@
 #![allow(clippy::type_complexity)]
 
 use crate::errors::AppError;
+use crate::sys_alarms::{self, SysAlarm};
 use reqwest::Client;
-use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 const DEFAULT_ZSCORE_THRESHOLD: f64 = 2.0;
 const DEFAULT_SHIFT_THRESHOLD: f64 = 0.10;
 
+/// Buckets (in milliseconds) used by the `simulation_latency_ms` histogram.
+const SIMULATION_LATENCY_BUCKETS_MS: &[f64] = &[
+    1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0,
+];
+
+/// Process-wide Prometheus registry holding the simulation latency histogram.
+///
+/// The histogram is registered once per process so that every
+/// [`SimulationService`] instance (and every test) observes into the same
+/// series. Registering a `prometheus::Histogram` with a registry automatically
+/// exposes the companion `simulation_latency_ms_count` and
+/// `simulation_latency_ms_sum` series alongside the buckets (issue #764).
+fn simulation_latency_registry() -> &'static prometheus::Registry {
+    static REGISTRY: OnceLock<prometheus::Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let registry = prometheus::Registry::new();
+        let histogram = prometheus::Histogram::with_opts(
+            prometheus::HistogramOpts::new(
+                "simulation_latency_ms",
+                "Latency of simulation runs in milliseconds",
+            )
+            .buckets(SIMULATION_LATENCY_BUCKETS_MS.to_vec()),
+        )
+        .expect("simulation_latency_ms histogram options must be valid");
+        registry
+            .register(Box::new(histogram))
+            .expect("simulation_latency_ms histogram must register exactly once");
+        registry
+    })
+}
+
+/// The shared `simulation_latency_ms` histogram.
+fn simulation_latency_histogram() -> &'static prometheus::Histogram {
+    static HISTOGRAM: OnceLock<prometheus::Histogram> = OnceLock::new();
+    HISTOGRAM.get_or_init(|| {
+        simulation_latency_registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.get_name() == "simulation_latency_ms")
+            .and_then(|family| family.get_metric().first().map(|m| m.get_histogram().clone()))
+            .map(|proto| prometheus::Histogram::from(proto))
+            .unwrap_or_else(|| {
+                prometheus::Histogram::with_opts(
+                    prometheus::HistogramOpts::new(
+                        "simulation_latency_ms",
+                        "Latency of simulation runs in milliseconds",
+                    )
+                    .buckets(SIMULATION_LATENCY_BUCKETS_MS.to_vec()),
+                )
+                .expect("simulation_latency_ms histogram options must be valid")
+            })
+    })
+}
+
+/// Record a simulation latency observation (in milliseconds) into the
+/// `simulation_latency_ms` histogram, which also updates the exported
+/// `simulation_latency_ms_count` and `simulation_latency_ms_sum` series.
+pub fn observe_simulation_latency_ms(latency_ms: f64) {
+    simulation_latency_histogram().observe(latency_ms);
+}
+
+/// Gather the Prometheus metric families for the simulation latency histogram.
+///
+/// Exposed so callers (and tests) can assert that `simulation_latency_ms_count`
+/// and `simulation_latency_ms_sum` are exported alongside the buckets.
+pub fn gather_simulation_latency_metrics() -> Vec<prometheus::proto::MetricFamily> {
+    simulation_latency_registry().gather()
+}
+
 /// Default ceiling on how many simulations a single API key may run at the
-/// same time. Operators can override it when building the service.
-pub const DEFAULT_MAX_CONCURRENT_SIMULATIONS_PER_KEY: usize = 4;
+/// same time. Operators can override it via `MAX_CONCURRENT_SIMULATIONS_PER_KEY`
+/// (see `AppConfig::max_concurrent_simulations_per_key`).
+pub const DEFAULT_MAX_CONCURRENT_SIMULATIONS_PER_KEY: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulationMetric {
@@ -113,11 +186,29 @@ impl ConcurrencyLimiter {
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, usize>> {
         // A panic in another request must not poison the limiter and lock every
-        // other API key out, so recover from a poisoned mutex instead.
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        // other API key out, so recover from a poisoned mutex instead of
+        // propagating the panic to concurrent simulations.
+        match self.in_flight.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                report_poisoned_limiter();
+                poisoned.into_inner()
+            }
+        }
     }
+}
+
+/// Emit a critical system alarm when the concurrency limiter's mutex is found
+/// poisoned. The guard is recovered and normal operation continues, but the
+/// event is surfaced so operators can investigate the original panic.
+fn report_poisoned_limiter() {
+    let alarm = SysAlarm::critical(
+        "simulation_service.concurrency_limiter",
+        "ConcurrencyLimiter mutex was poisoned by a panicking simulation task; \
+         recovered the guard and continued",
+    );
+    eprintln!("[CRITICAL] {alarm}");
+    sys_alarms::emit(alarm);
 }
 
 /// RAII guard for a reserved per-key simulation slot.
@@ -140,10 +231,15 @@ impl ConcurrencyPermit {
 
 impl Drop for ConcurrencyPermit {
     fn drop(&mut self) {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Recover from a poisoned mutex rather than panicking inside `drop`,
+        // which would abort the process if the drop runs during unwinding.
+        let mut in_flight = match self.in_flight.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                report_poisoned_limiter();
+                poisoned.into_inner()
+            }
+        };
         if let Some(count) = in_flight.get_mut(&self.api_key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -155,37 +251,65 @@ impl Drop for ConcurrencyPermit {
 
 #[derive(Debug, Clone)]
 pub struct SimulationService {
-    db_path: PathBuf,
+    /// Shared connection pool configured with WAL journal mode.
+    ///
+    /// Using `sqlx::SqlitePool` (instead of a bare `rusqlite::Connection`)
+    /// eliminates `SQLITE_BUSY` errors when concurrent requests read and write
+    /// the metrics database at the same time (issue #561).  WAL mode allows
+    /// one writer and many readers to proceed without blocking each other.
+    pool: SqlitePool,
     shift_threshold: f64,
     zscore_threshold: f64,
     webhook_url: Option<String>,
     limiter: ConcurrencyLimiter,
+    worker_pool: Arc<SimulationWorkerPool>,
 }
 
 impl SimulationService {
-    pub fn new(db_path: impl AsRef<Path>, webhook_url: Option<String>) -> Result<Self, AppError> {
-        Self::new_with_limit(
-            db_path,
-            webhook_url,
-            DEFAULT_MAX_CONCURRENT_SIMULATIONS_PER_KEY,
-        )
+    pub async fn new(
+        db_path: impl AsRef<Path>,
+        webhook_url: Option<String>,
+    ) -> Result<Self, AppError> {
+        Self::new_with_limit(db_path, webhook_url, DEFAULT_MAX_CONCURRENT_SIMULATIONS_PER_KEY)
+            .await
     }
 
     /// Like [`SimulationService::new`], but with an explicit per-API-key
     /// concurrency ceiling.
-    pub fn new_with_limit(
+    pub async fn new_with_limit(
         db_path: impl AsRef<Path>,
         webhook_url: Option<String>,
         max_concurrent_per_key: usize,
     ) -> Result<Self, AppError> {
+        let url = format!(
+            "sqlite://{}",
+            db_path.as_ref().to_string_lossy()
+        );
+        // Open (or create) the database with WAL journal mode so that
+        // concurrent readers are never blocked by an in-progress write and
+        // vice-versa.  This eliminates the SQLITE_BUSY errors that occurred
+        // when rusqlite and sqlx opened separate connection paths to the same
+        // file (issue #561).
+        let options = SqliteConnectOptions::from_str(&url)
+            .map_err(|e| AppError::Internal(format!("Invalid SQLite URL: {e}")))?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(options)
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed to open metrics database: {e}")))?;
+
         let service = Self {
-            db_path: db_path.as_ref().to_path_buf(),
+            pool,
             shift_threshold: DEFAULT_SHIFT_THRESHOLD,
             zscore_threshold: DEFAULT_ZSCORE_THRESHOLD,
             webhook_url,
             limiter: ConcurrencyLimiter::new(max_concurrent_per_key),
+            worker_pool: Arc::new(SimulationWorkerPool::from_env()),
         };
-        service.ensure_schema()?;
+        service.ensure_schema().await?;
         Ok(service)
     }
 
@@ -193,6 +317,18 @@ impl SimulationService {
     pub fn with_concurrency_limit(mut self, max_concurrent_per_key: usize) -> Self {
         self.limiter = ConcurrencyLimiter::new(max_concurrent_per_key);
         self
+    }
+
+    /// Override the size of the fixed simulation worker pool on an existing
+    /// service (issue #748).
+    pub fn with_worker_pool_size(mut self, size: usize) -> Self {
+        self.worker_pool = Arc::new(SimulationWorkerPool::new(size));
+        self
+    }
+
+    /// The configured size of the simulation worker pool.
+    pub fn worker_pool_size(&self) -> usize {
+        self.worker_pool.size()
     }
 
     /// The configured per-API-key concurrency ceiling.
@@ -230,19 +366,72 @@ impl SimulationService {
         metric: SimulationMetric,
     ) -> Result<AnalysisResult, AppError> {
         let _permit = self.limiter.try_acquire(api_key)?;
+        self.dispatch_to_worker_pool(metric).await
+    }
+
+    /// Dispatch a simulation request to the fixed-size worker pool instead of
+    /// spawning an unbounded task per request (issue #748).
+    async fn dispatch_to_worker_pool(
+        &self,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let service = self.clone();
+        self.worker_pool
+            .spawn(async move { service.record_and_analyze(metric).await })
+            .await
+            .map_err(|err| match err {
+                TaskQueueError::Full => AppError::TooManyRequests(
+                    "Simulation worker pool is saturated; please retry later".to_string(),
+                ),
+                TaskQueueError::Closed => AppError::Internal(
+                    "Simulation worker pool has been shut down".to_string(),
+                ),
+            })?
+    }
+
+    /// Resolve the `source_account` for a simulation request.
+    ///
+    /// The authenticated account (derived from the JWT claims) is always
+    /// authoritative. If the caller supplied a `source_account` that does not
+    /// match the authenticated account, the request is rejected with
+    /// [`AppError::Forbidden`] (HTTP `403`) so a user cannot impersonate
+    /// another account in profiling results or leak their fee history.
+    pub fn resolve_source_account(
+        authenticated_account: &str,
+        requested_source_account: Option<&str>,
+    ) -> Result<String, AppError> {
+        if let Some(requested) = requested_source_account {
+            if requested != authenticated_account {
+                return Err(AppError::Forbidden(
+                    "source_account does not match the authenticated account".into(),
+                ));
+            }
+        }
+        Ok(authenticated_account.to_string())
+    }
+
+    /// Record and analyze a metric on behalf of an authenticated account.
+    ///
+    /// The `source_account` is derived from the authenticated account (JWT
+    /// claims), never from the request body. A caller-supplied
+    /// `requested_source_account` that mismatches the authenticated account is
+    /// rejected with [`AppError::Forbidden`] (HTTP `403`).
+    pub async fn record_and_analyze_for_account(
+        &self,
+        api_key: &str,
+        authenticated_account: &str,
+        requested_source_account: Option<&str>,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let _source_account =
+            Self::resolve_source_account(authenticated_account, requested_source_account)?;
+        let _permit = self.limiter.try_acquire(api_key)?;
         self.record_and_analyze(metric).await
     }
 
-    fn connect(&self) -> Result<Connection, AppError> {
-        Connection::open(&self.db_path)
-            .map_err(|e| AppError::Internal(format!("Failed to open metrics database: {e}")))
-    }
-
-    fn ensure_schema(&self) -> Result<(), AppError> {
-        let conn = self.connect()?;
-        conn.execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS simulation_metrics (
+    async fn ensure_schema(&self) -> Result<(), AppError> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS simulation_metrics (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 contract TEXT NOT NULL,
                 method TEXT NOT NULL,
@@ -251,12 +440,22 @@ impl SimulationService {
                 ram_bytes INTEGER NOT NULL,
                 ledger_footprint INTEGER NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to create simulation_metrics table: {e}")))?;
 
-            CREATE INDEX IF NOT EXISTS idx_simulation_lookup
-                ON simulation_metrics(contract, method, code_hash, created_at);
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_simulation_lookup
+                ON simulation_metrics(contract, method, code_hash, created_at)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to create simulation index: {e}")))?;
 
-            CREATE TABLE IF NOT EXISTS simulation_alerts (
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS simulation_alerts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 simulation_metric_id INTEGER NOT NULL,
                 contract TEXT NOT NULL,
@@ -265,10 +464,12 @@ impl SimulationService {
                 details_json TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(simulation_metric_id) REFERENCES simulation_metrics(id)
-            );
-            ",
+            )",
         )
-        .map_err(|e| AppError::Internal(format!("Failed to create metrics schema: {e}")))?;
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to create simulation_alerts table: {e}")))?;
+
         Ok(())
     }
 
@@ -276,19 +477,30 @@ impl SimulationService {
         &self,
         metric: SimulationMetric,
     ) -> Result<AnalysisResult, AppError> {
-        let baseline =
-            self.load_historical_stats(&metric.contract, &metric.method, &metric.code_hash)?;
+        let started = Instant::now();
+        let result = self.record_and_analyze_inner(metric).await;
+        observe_simulation_latency_ms(started.elapsed().as_secs_f64() * 1_000.0);
+        result
+    }
+
+    async fn record_and_analyze_inner(
+        &self,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let baseline = self
+            .load_historical_stats(&metric.contract, &metric.method, &metric.code_hash)
+            .await?;
         let outliers = if let Some((ref historical, ref rows)) = baseline {
             self.detect_outliers(&metric, historical, rows)
         } else {
             Vec::new()
         };
 
-        let metric_id = self.insert_metric(&metric)?;
+        let metric_id = self.insert_metric(&metric).await?;
         let alert_triggered = !outliers.is_empty();
 
         if alert_triggered {
-            self.store_alert(metric_id, &metric, &outliers)?;
+            self.store_alert(metric_id, &metric, &outliers).await?;
             self.emit_alert(&metric, &outliers).await;
         }
 
@@ -300,27 +512,27 @@ impl SimulationService {
         })
     }
 
-    fn insert_metric(&self, metric: &SimulationMetric) -> Result<i64, AppError> {
-        let conn = self.connect()?;
-        conn.execute(
-            "
-            INSERT INTO simulation_metrics (contract, method, code_hash, cpu_instructions, ram_bytes, ledger_footprint)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ",
-            params![
-                metric.contract,
-                metric.method,
-                metric.code_hash,
-                metric.cpu_instructions as i64,
-                metric.ram_bytes as i64,
-                metric.ledger_footprint as i64
-            ],
+    async fn insert_metric(&self, metric: &SimulationMetric) -> Result<i64, AppError> {
+        let cpu = metric.cpu_instructions as i64;
+        let ram = metric.ram_bytes as i64;
+        let ledger = metric.ledger_footprint as i64;
+        let result = sqlx::query(
+            "INSERT INTO simulation_metrics (contract, method, code_hash, cpu_instructions, ram_bytes, ledger_footprint)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
+        .bind(&metric.contract)
+        .bind(&metric.method)
+        .bind(&metric.code_hash)
+        .bind(cpu)
+        .bind(ram)
+        .bind(ledger)
+        .execute(&self.pool)
+        .await
         .map_err(|e| AppError::Internal(format!("Failed to insert simulation metric: {e}")))?;
-        Ok(conn.last_insert_rowid())
+        Ok(result.last_insert_rowid())
     }
 
-    fn store_alert(
+    async fn store_alert(
         &self,
         simulation_metric_id: i64,
         metric: &SimulationMetric,
@@ -328,58 +540,54 @@ impl SimulationService {
     ) -> Result<(), AppError> {
         let details_json = serde_json::to_string(outliers)
             .map_err(|e| AppError::Internal(format!("Failed to serialize alert details: {e}")))?;
-        let conn = self.connect()?;
-        conn.execute(
-            "
-            INSERT INTO simulation_alerts (simulation_metric_id, contract, method, code_hash, details_json)
-            VALUES (?, ?, ?, ?, ?)
-            ",
-            params![
-                simulation_metric_id,
-                metric.contract,
-                metric.method,
-                metric.code_hash,
-                details_json
-            ],
+        sqlx::query(
+            "INSERT INTO simulation_alerts (simulation_metric_id, contract, method, code_hash, details_json)
+             VALUES (?, ?, ?, ?, ?)",
         )
+        .bind(simulation_metric_id)
+        .bind(&metric.contract)
+        .bind(&metric.method)
+        .bind(&metric.code_hash)
+        .bind(&details_json)
+        .execute(&self.pool)
+        .await
         .map_err(|e| AppError::Internal(format!("Failed to store simulation alert: {e}")))?;
         Ok(())
     }
 
-    fn load_historical_stats(
+    async fn load_historical_stats(
         &self,
         contract: &str,
         method: &str,
         code_hash: &str,
     ) -> Result<Option<(HistoricalAverages, Vec<(u64, u64, u64)>)>, AppError> {
-        let conn = self.connect()?;
-        let mut stmt = conn
-            .prepare(
-                "
-                SELECT cpu_instructions, ram_bytes, ledger_footprint
-                FROM simulation_metrics
-                WHERE contract = ?1 AND method = ?2 AND code_hash = ?3
-                ",
-            )
-            .map_err(|e| AppError::Internal(format!("Failed to prepare history query: {e}")))?;
+        let rows = sqlx::query(
+            "SELECT cpu_instructions, ram_bytes, ledger_footprint
+             FROM simulation_metrics
+             WHERE contract = ? AND method = ? AND code_hash = ?",
+        )
+        .bind(contract)
+        .bind(method)
+        .bind(code_hash)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to query historical metrics: {e}")))?;
 
-        let rows = stmt
-            .query_map(params![contract, method, code_hash], |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u64,
-                    row.get::<_, i64>(1)? as u64,
-                    row.get::<_, i64>(2)? as u64,
-                ))
-            })
-            .map_err(|e| AppError::Internal(format!("Failed to query historical metrics: {e}")))?;
-
-        let data: Result<Vec<_>, _> = rows.collect();
-        let data = data
-            .map_err(|e| AppError::Internal(format!("Failed to read historical metrics: {e}")))?;
-
-        if data.is_empty() {
+        if rows.is_empty() {
             return Ok(None);
         }
+
+        use sqlx::Row as _;
+        let data: Vec<(u64, u64, u64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<i64, _>(0) as u64,
+                    r.get::<i64, _>(1) as u64,
+                    r.get::<i64, _>(2) as u64,
+                )
+            })
+            .collect();
 
         let n = data.len() as f64;
         let cpu_sum: f64 = data.iter().map(|r| r.0 as f64).sum();
@@ -535,8 +743,8 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use rusqlite::Connection;
     use std::fs;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDbPath(PathBuf);
@@ -576,19 +784,21 @@ mod tests {
         }
     }
 
-    fn alert_count(db_path: &Path) -> usize {
-        let conn = Connection::open(db_path).expect("open sqlite database");
-        conn.query_row("SELECT COUNT(*) FROM simulation_alerts", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .expect("count alerts") as usize
+    async fn alert_count(pool: &SqlitePool) -> usize {
+        use sqlx::Row as _;
+        let row = sqlx::query("SELECT COUNT(*) FROM simulation_alerts")
+            .fetch_one(pool)
+            .await
+            .expect("count alerts");
+        row.get::<i64, _>(0) as usize
     }
 
     #[tokio::test]
     async fn first_sample_has_no_historical_baseline() {
         let db_path = TempDbPath::new("first_sample_has_no_historical_baseline");
-        let service =
-            SimulationService::new(&db_path.0, None).expect("initialize simulation service");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service");
 
         let result = service
             .record_and_analyze(metric("token", "mint", "hash-a", 100, 100, 100))
@@ -598,14 +808,15 @@ mod tests {
         assert!(!result.has_historical_baseline);
         assert!(!result.alert_triggered);
         assert!(result.outliers.is_empty());
-        assert_eq!(alert_count(&db_path.0), 0);
+        assert_eq!(alert_count(&service.pool).await, 0);
     }
 
     #[tokio::test]
     async fn same_code_hash_shift_over_ten_percent_triggers_alert() {
         let db_path = TempDbPath::new("same_code_hash_shift_triggers_alert");
-        let service =
-            SimulationService::new(&db_path.0, None).expect("initialize simulation service");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service");
 
         service
             .record_and_analyze(metric("token", "mint", "hash-a", 100, 200, 300))
@@ -620,14 +831,15 @@ mod tests {
         assert!(result.has_historical_baseline);
         assert!(result.alert_triggered);
         assert!(!result.outliers.is_empty());
-        assert_eq!(alert_count(&db_path.0), 1);
+        assert_eq!(alert_count(&service.pool).await, 1);
     }
 
     #[tokio::test]
     async fn different_code_hash_does_not_trigger_no_code_change_alert() {
         let db_path = TempDbPath::new("different_code_hash_does_not_alert");
-        let service =
-            SimulationService::new(&db_path.0, None).expect("initialize simulation service");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service");
 
         service
             .record_and_analyze(metric("token", "transfer", "hash-a", 100, 200, 300))
@@ -642,14 +854,15 @@ mod tests {
         assert!(!result.has_historical_baseline);
         assert!(!result.alert_triggered);
         assert!(result.outliers.is_empty());
-        assert_eq!(alert_count(&db_path.0), 0);
+        assert_eq!(alert_count(&service.pool).await, 0);
     }
 
     #[tokio::test]
     async fn z_score_outlier_triggers_even_under_ten_percent_shift() {
         let db_path = TempDbPath::new("z_score_outlier_triggers_alert");
-        let service =
-            SimulationService::new(&db_path.0, None).expect("initialize simulation service");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service");
 
         for cpu in [95_u64, 100, 100, 102, 103] {
             service
@@ -676,7 +889,7 @@ mod tests {
             .z_score
             .map(|z| z.abs() > DEFAULT_ZSCORE_THRESHOLD)
             .unwrap_or(false));
-        assert_eq!(alert_count(&db_path.0), 1);
+        assert_eq!(alert_count(&service.pool).await, 1);
     }
 
     // ── Per-API-key concurrency limit (issue #25) ────────────────────────
@@ -759,6 +972,7 @@ mod tests {
     async fn record_and_analyze_for_key_rejects_over_limit() {
         let db_path = TempDbPath::new("per_key_concurrency_limit");
         let service = SimulationService::new_with_limit(&db_path.0, None, 1)
+            .await
             .expect("initialize simulation service");
         assert_eq!(service.max_concurrent_simulations_per_key(), 1);
 
@@ -775,19 +989,18 @@ mod tests {
         assert_eq!(err.into_response().status(), StatusCode::TOO_MANY_REQUESTS);
 
         // The rejected request must not have touched the database.
-        let conn = Connection::open(&db_path.0).expect("open sqlite database");
-        let persisted: i64 = conn
-            .query_row("SELECT COUNT(*) FROM simulation_metrics", [], |row| {
-                row.get(0)
-            })
+        use sqlx::Row as _;
+        let row = sqlx::query("SELECT COUNT(*) FROM simulation_metrics")
+            .fetch_one(&service.pool)
+            .await
             .expect("count metrics");
+        let persisted: i64 = row.get(0);
         assert_eq!(persisted, 0);
 
         drop(held);
         assert_eq!(service.in_flight_simulations("key-a"), 0);
 
-        // Once the slot is released the same key can run again, and the slot is
-        // returned after the call completes.
+        // Once the slot is released the same key can run again.
         service
             .record_and_analyze_for_key("key-a", metric("token", "mint", "hash-a", 1, 1, 1))
             .await
@@ -795,10 +1008,40 @@ mod tests {
         assert_eq!(service.in_flight_simulations("key-a"), 0);
     }
 
+    #[test]
+    fn simulation_latency_histogram_exports_count_and_sum() {
+        let before = gather_simulation_latency_metrics();
+        let (count_before, sum_before) = histogram_count_and_sum(&before);
+
+        observe_simulation_latency_ms(42.0);
+
+        let after = gather_simulation_latency_metrics();
+        let (count_after, sum_after) = histogram_count_and_sum(&after);
+
+        assert_eq!(count_after, count_before + 1);
+        assert!((sum_after - (sum_before + 42.0)).abs() < 1e-6);
+    }
+
+    fn histogram_count_and_sum(
+        families: &[prometheus::proto::MetricFamily],
+    ) -> (u64, f64) {
+        let family = families
+            .iter()
+            .find(|f| f.get_name() == "simulation_latency_ms")
+            .expect("simulation_latency_ms metric family must be exported");
+        let histogram = family
+            .get_metric()
+            .first()
+            .expect("histogram must have at least one metric")
+            .get_histogram();
+        (histogram.get_sample_count(), histogram.get_sample_sum())
+    }
+
     #[tokio::test]
     async fn record_and_analyze_for_key_keeps_keys_independent() {
         let db_path = TempDbPath::new("per_key_independent_limits");
         let service = SimulationService::new_with_limit(&db_path.0, None, 1)
+            .await
             .expect("initialize simulation service");
 
         let held = service
@@ -815,4 +1058,123 @@ mod tests {
         drop(held);
         assert_eq!(service.in_flight_simulations("key-a"), 0);
     }
+
+    // ── Fixed-size worker pool (issue #748) ──────────────────────────────
+
+    #[tokio::test]
+    async fn worker_pool_size_is_configurable() {
+        let db_path = TempDbPath::new("worker_pool_size_configurable");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service")
+            .with_worker_pool_size(2);
+
+        assert_eq!(service.worker_pool_size(), 2);
+
+        let result = service
+            .record_and_analyze_for_key("key-a", metric("token", "mint", "hash-a", 1, 1, 1))
+            .await
+            .expect("simulation should run through the pool");
+        assert!(!result.has_historical_baseline);
+    }
+
+    #[tokio::test]
+    async fn worker_pool_bounds_concurrent_execution() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = SimulationWorkerPool::new(2);
+        assert_eq!(pool.size(), 2);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let pool = &pool;
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(async move {
+                pool.spawn(async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+            });
+        }
+
+        for handle in handles {
+            // A saturated queue may reject some submissions; that is expected
+            // and still proves the pool is bounded.
+            let _ = handle.await;
+        }
+
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "pool must never run more than its configured size concurrently"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_pool_reports_full_queue() {
+        let pool = SimulationWorkerPool::new(1);
+
+        // Occupy the single worker with a long-running job.
+        let blocker = pool.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        let blocker = tokio::spawn(blocker);
+
+        // Fill the bounded queue.
+        let mut saw_full = false;
+        for _ in 0..16 {
+            match pool
+                .spawn(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await })
+                .await
+            {
+                Ok(()) => {}
+                Err(TaskQueueError::Full) => {
+                    saw_full = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected pool error: {other:?}"),
+            }
+        }
+
+        let _ = blocker.await;
+        assert!(saw_full, "saturated pool should report TaskQueueError::Full");
+    }
 }
+
+/// Sample Prometheus alert rule for average simulation latency (issue #764).
+///
+/// The `simulation_latency_ms` histogram exports the companion
+/// `simulation_latency_ms_count` and `simulation_latency_ms_sum` series, which
+/// allows ratio-based SLO alerting:
+///
+/// ```yaml
+/// groups:
+///   - name: simulation-latency
+///     rules:
+///       - alert: SimulationLatencyHigh
+///         expr: rate(simulation_latency_ms_sum[5m]) / rate(simulation_latency_ms_count[5m]) > 500
+///         for: 10m
+///         labels:
+///           severity: warning
+///         annotations:
+///           summary: "Average simulation latency exceeds 500ms"
+/// ```
+#[allow(dead_code)]
+const SIMULATION_LATENCY_ALERT_RULE_DOC: &str = r#"
+groups:
+  - name: simulation-latency
+    rules:
+      - alert: SimulationLatencyHigh
+        expr: rate(simulation_latency_ms_sum[5m]) / rate(simulation_latency_ms_count[5m]) > 500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Average simulation latency exceeds 500ms"
+"#;

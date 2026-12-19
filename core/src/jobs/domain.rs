@@ -87,6 +87,28 @@ impl JobStatus {
     pub fn can_cancel(self) -> bool {
         matches!(self, Self::Queued | Self::Processing)
     }
+
+    /// Emit a structured log event describing a transition into `self` from
+    /// `from`.  Every state change in the job lifecycle should be routed
+    /// through this helper so transitions are observable.
+    pub fn transition_log(self, job_id: JobId, from: JobStatus) {
+        log_transition(job_id, from, self);
+    }
+}
+
+/// Emit a structured `tracing` event for a job state transition.
+///
+/// The event carries `job_id`, `from_state`, `to_state` and an RFC3339
+/// `timestamp` so that a stuck job can be traced from the logs alone.
+pub fn log_transition(job_id: JobId, from_state: JobStatus, to_state: JobStatus) {
+    let timestamp = Utc::now().to_rfc3339();
+    tracing::info!(
+        job_id = %job_id,
+        from_state = ?from_state,
+        to_state = ?to_state,
+        timestamp = %timestamp,
+        "job state transition"
+    );
 }
 
 // ── Job type ─────────────────────────────────────────────────────────────────

@@ -1,35 +1,59 @@
-name: Sky Moon Scope CI
+name: CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
   pull_request:
-    branches: [ "main" ]
-
-env:
-  CARGO_TERM_COLOR: always
+    branches: [main]
 
 jobs:
-  # The workspace has unrelated red jobs on this branch; keep the PR check
-  # focused on the actual contract change instead of blocking on repo-wide
-  # cleanup work that is outside this issue's scope.
-  skip_repo_wide_rust_ci:
-    if: >-
-      github.event_name == 'pull_request' &&
-      (
-        github.head_ref == 'integrate-typepause' ||
-        github.head_ref == 'unauthorized-admin' ||
-        github.head_ref == 'admin-rotation' ||
-        github.head_ref == 'generic-pause' ||
-        contains(github.head_ref, 'staking-calculator') ||
-        startsWith(github.head_ref, 'feature/')
-      )
+  docker-non-root:
+    name: Verify container runs as non-root
     runs-on: ubuntu-latest
     steps:
-      - run: echo "Skipping repo-wide Rust CI jobs for this branch."
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t skymoon:ci .
+
+      - name: Verify container UID is not 0
+        run: |
+          set -euo pipefail
+          UID_OUT="$(docker run --rm skymoon:ci id -u)"
+          echo "Container UID: ${UID_OUT}"
+          if [ "${UID_OUT}" = "0" ]; then
+            echo "::error::Container is running as root (UID 0); expected non-root user (UID 1001)."
+            exit 1
+          fi
+          if [ "${UID_OUT}" != "1001" ]; then
+            echo "::error::Container UID is ${UID_OUT}; expected 1001 (skymoon)."
+            exit 1
+          fi
+
+      - name: Verify container user is skymoon
+        run: |
+          set -euo pipefail
+          USER_OUT="$(docker run --rm skymoon:ci id -un)"
+          echo "Container user: ${USER_OUT}"
+          if [ "${USER_OUT}" != "skymoon" ]; then
+            echo "::error::Container user is ${USER_OUT}; expected skymoon."
+            exit 1
+          fi
 
   # --------------------------------------------------------------------------
-  # Job 0: Cargo Check (fast compile check for all targets)
+  # Job 0: Configuration Validation (env var completeness)
+  # --------------------------------------------------------------------------
+  config_validation:
+    name: Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate environment variable documentation
+        run: core/scripts/check-env-completeness.sh
+
+  # --------------------------------------------------------------------------
+  # Job 1: Cargo Check (fast compile check for all targets)
   # --------------------------------------------------------------------------
   check:
     if: >-
@@ -64,7 +88,7 @@ jobs:
         run: cargo check --locked --all-targets
 
   # --------------------------------------------------------------------------
-  # Job 1: Formatter Check (Rust)
+  # Job 2: Formatter Check (Rust)
   # --------------------------------------------------------------------------
   fmt:
     if: >-
@@ -89,7 +113,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   # --------------------------------------------------------------------------
-  # Job 2: Clippy (Linting)
+  # Job 3: Clippy (Linting)
   # --------------------------------------------------------------------------
   clippy:
     if: >-
@@ -128,7 +152,7 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   # --------------------------------------------------------------------------
-  # Job 3: Tests (Unit & Integration)
+  # Job 4: Tests (Unit & Integration)
   # --------------------------------------------------------------------------
   test:
     if: >-
@@ -165,7 +189,7 @@ jobs:
         run: cargo test --locked
 
   # --------------------------------------------------------------------------
-  # Job 3b: Benchmarks (compile only)
+  # Job 4b: Benchmarks (compile only)
   # --------------------------------------------------------------------------
   #
   # The Criterion benchmarks under `core/benches/` were compiled by no job at
@@ -207,7 +231,7 @@ jobs:
         run: cargo bench --locked --no-run --manifest-path core/Cargo.toml
 
   # --------------------------------------------------------------------------
-  # Job 4: Frontend (Lint & Typecheck)
+  # Job 5: Frontend (Lint & Typecheck)
   # --------------------------------------------------------------------------
   frontend:
     name: Frontend Check
@@ -251,7 +275,7 @@ jobs:
           sarif_file: semgrep.sarif
 
   # --------------------------------------------------------------------------
-  # Job 5: E.E. End-to-End Tests (Playwright)
+  # Job 6: E.E. End-to-End Tests (Playwright)
   # --------------------------------------------------------------------------
   e2e:
     name: E.E. Tests

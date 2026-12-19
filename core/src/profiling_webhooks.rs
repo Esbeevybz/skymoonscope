@@ -10,7 +10,7 @@ use hmac::{Hmac, Mac};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
 use thiserror::Error;
@@ -99,6 +99,48 @@ pub struct ProfilingWebhookPayload {
     pub timestamp: String,
 }
 
+/// Environment variable controlling whether `source_account` values are redacted
+/// (hashed) in webhook payloads. Defaults to `true` when unset.
+pub const WEBHOOK_REDACT_SOURCE_ACCOUNT_ENV: &str = "WEBHOOK_REDACT_SOURCE_ACCOUNT";
+
+/// Returns whether source account redaction is enabled.
+///
+/// Reads `WEBHOOK_REDACT_SOURCE_ACCOUNT`; defaults to `true` when unset.
+pub fn redact_source_account_enabled() -> bool {
+    std::env::var(WEBHOOK_REDACT_SOURCE_ACCOUNT_ENV)
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true)
+}
+
+/// Compute a stable hash for a source account value.
+pub fn hash_source_account(account: &str) -> String {
+    let digest = Sha256::digest(account.as_bytes());
+    format!("sha256:{}", hex::encode(digest))
+}
+
+/// Recursively replace any `source_account` string values in a JSON value with a stable hash.
+pub fn redact_source_accounts(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if key == "source_account" {
+                    if let Value::String(account) = val {
+                        *account = hash_source_account(account);
+                    }
+                } else {
+                    redact_source_accounts(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_source_accounts(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Sign a webhook payload with HMAC-SHA256.
 pub fn sign_webhook_payload(secret: &str, payload: &[u8]) -> String {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
@@ -115,10 +157,16 @@ pub async fn deliver_profiling_webhook(
 ) -> Result<(), WebhookError> {
     webhook_config.validate()?;
 
-    let body = serde_json::to_vec(&payload)?;
     let timeout = Duration::from_secs(webhook_config.timeout_secs);
+    let mut payload = payload;
+
+    if redact_source_account_enabled() {
+        redact_source_accounts(&mut payload.result);
+    }
 
     for attempt in 1..=webhook_config.max_retries {
+        payload.timestamp = Utc::now().to_rfc3339();
+        let body = serde_json::to_vec(&payload)?;
         let mut request = client
             .post(&webhook_config.config.callback_url)
             .header("Content-Type", "application/json")
@@ -187,6 +235,90 @@ pub async fn deliver_profiling_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Bytes, extract::State, http::HeaderMap, routing::post, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    #[derive(Clone)]
+    struct RetryState {
+        attempts: Arc<AtomicUsize>,
+        deliveries: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+    }
+
+    async fn receive_retry(
+        State(state): State<RetryState>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> axum::http::StatusCode {
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        let timestamp = payload["timestamp"].as_str().unwrap().to_string();
+        let signature = headers
+            .get(WEBHOOK_SIGNATURE_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        state
+            .deliveries
+            .lock()
+            .unwrap()
+            .push((timestamp, signature, body.to_vec()));
+
+        if state.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            axum::http::StatusCode::OK
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_uses_fresh_timestamp_and_signature() {
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let state = RetryState {
+            attempts: Arc::new(AtomicUsize::new(0)),
+            deliveries: deliveries.clone(),
+        };
+        let app = Router::new()
+            .route("/webhook", post(receive_retry))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let secret = "a-secret-that-is-at-least-thirty-two-bytes";
+        let config = ProfileWebhookConfig {
+            config: WebhookConfig {
+                callback_url: format!("http://{address}/webhook"),
+                headers: None,
+                secret: Some(secret.to_string()),
+            },
+            timeout_secs: 5,
+            max_retries: 2,
+        };
+        let payload = ProfilingWebhookPayload {
+            request_id: Some("req-123".to_string()),
+            function_name: "transfer".to_string(),
+            result: json!({"total_instructions": 1000}),
+            timestamp: "stale timestamp".to_string(),
+        };
+
+        deliver_profiling_webhook(&reqwest::Client::new(), &config, payload)
+            .await
+            .unwrap();
+
+        let deliveries = deliveries.lock().unwrap();
+        assert_eq!(deliveries.len(), 2);
+        assert_ne!(deliveries[0].0, deliveries[1].0);
+        for (_, signature, body) in deliveries.iter() {
+            assert_eq!(&sign_webhook_payload(secret, body), signature);
+        }
+    }
 
     #[test]
     fn test_webhook_config_validation_success() {
@@ -276,6 +408,30 @@ mod tests {
         let sig2 = sign_webhook_payload(secret, payload);
 
         assert_eq!(sig1, sig2);
+    }
+
+    #[test]
+    fn test_redact_source_accounts_hashes_values() {
+        let mut value = json!({
+            "source_account": "GABC123",
+            "nested": {"source_account": "GDEF456", "other": "keep"},
+            "list": [{"source_account": "GHIJ789"}]
+        });
+
+        redact_source_accounts(&mut value);
+
+        assert_eq!(value["source_account"], hash_source_account("GABC123"));
+        assert_eq!(value["nested"]["source_account"], hash_source_account("GDEF456"));
+        assert_eq!(value["nested"]["other"], "keep");
+        assert_eq!(value["list"][0]["source_account"], hash_source_account("GHIJ789"));
+        assert!(!value.to_string().contains("GABC123"));
+    }
+
+    #[test]
+    fn test_hash_source_account_is_stable() {
+        assert_eq!(hash_source_account("GABC123"), hash_source_account("GABC123"));
+        assert_ne!(hash_source_account("GABC123"), hash_source_account("GDEF456"));
+        assert!(hash_source_account("GABC123").starts_with("sha256:"));
     }
 
     #[test]

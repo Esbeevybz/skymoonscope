@@ -259,7 +259,52 @@ the new contract.
 
 ---
 
-## 7. Heatmap virtualization and performance optimization (issue #383)
+## 7. Heatmap floating tooltip with exact values (issue #382)
+
+Hovering any cell in the **CPU Hotspot** grid now shows a small floating tooltip
+pinned near the cursor with the full exact values for that function — not just
+the abbreviated numbers displayed inside the cell itself.
+
+| File | Role |
+| --- | --- |
+| `components/heatmap/HeatmapFloatingTooltip.tsx` | The tooltip component — fixed-position overlay, viewport-aware |
+| `components/heatmap/HeatmapCell.tsx` | `onMouseMove` prop added to forward cursor coordinates |
+| `components/ResourceHeatmap.tsx` | `tooltipPosition` state, `handleCellMouseMove` callback, tooltip rendered at root |
+| `components/heatmap/index.ts` | `HeatmapFloatingTooltip`, `TooltipPosition`, `fmtInstrFull` re-exported |
+| `components/heatmap.test.cjs` | 18 unit tests covering position logic, value formatting, and cell data integrity |
+
+### What the tooltip shows
+
+| Field | Value |
+| --- | --- |
+| Severity label | `CRITICAL` / `HIGH` / `MEDIUM` / `LOW` / `TRACE` (colour-coded) |
+| Category badge | `AUTH`, `STORAGE`, `COMPUTE`, `I/O`, `UTIL` |
+| Full function name | Complete `contract::function` identifier (not the truncated display name) |
+| CPU share | Exact percentage to 2 decimal places (e.g. `24.50%`) |
+| Call-graph depth | Integer depth from entry point (0 = root) |
+| Instruction count (exact) | Full comma-formatted integer (e.g. `24,500,000`) — not the compact `24.5M` |
+| Budget usage | Percentage of the 100M Soroban CPU limit to 3 decimal places, with a proportional fill bar |
+
+### Positioning
+
+The tooltip is rendered with `position: fixed` so it escapes any
+`overflow: hidden` ancestor. Viewport-aware clamping logic runs on each
+`mousemove` event:
+
+- Default: tooltip appears 14 px right and below the cursor.
+- **Right-edge flip**: if the tooltip would overflow the viewport right edge by
+  more than 8 px, it is placed to the left of the cursor instead.
+- **Bottom-edge flip**: if the tooltip would overflow the viewport bottom edge,
+  it is placed above the cursor instead.
+- Both axes clamp to a minimum of 8 px from the edge, so the tooltip is always
+  fully visible.
+
+The tooltip is `pointer-events-none`, so it never interferes with hovering the
+cells underneath it.
+
+---
+
+## 8. Heatmap virtualization and performance optimization (issue #383)
 
 For contracts with large call graphs or high function counts (>500 cells), the
 resource heatmap virtualizes row rendering to eliminate DOM layout thrashing and
@@ -363,3 +408,131 @@ Fixes floating-point precision loss and rounding error at high compounding frequ
 - **Compounded APY Metric**: Calculates and exposes `compoundedApyPercent` = $((1 + r/n)^n - 1) \times 100$, displaying the true annual compounding yield in the Effective APY card.
 - **Milestone Schedule Synchronization**: Guarantees the final milestone row at month $m = \text{months}$ matches `totalBalance` and `totalInterest` to the exact cent without rounding drift.
 
+
+---
+
+## 11. Animated CPU instruction utilization gauge
+
+An interactive radial gauge component that visualizes CPU instruction utilization as a percentage with smooth animations and severity-based color zones.
+
+| File | Role |
+| --- | --- |
+| `components/CPUGauge.tsx` | React component with animated SVG needle, color zones (green/amber/orange/red), scale tick marks, and utilization breakdown display |
+| `components/CPUGauge.test.cjs` | Unit tests for severity calculations, color mapping, needle rotation, formatting, and animations |
+| `components/ResultsPanel.tsx` | Integration point displaying the gauge alongside NutritionLabel and GasUsageChart in a 3-column grid |
+
+**Where to find it:** In the **Result** tab after running a contract simulation, the gauge appears in the metrics grid below the ResourceHeatmap.
+
+**Features:**
+
+- **Animated Needle**: Rotates smoothly (180° range) across severity zones using Framer Motion spring animation with live utilization percentage.
+- **Severity Levels**: Color-coded zones indicate resource usage:
+  - **Low** (green, <50%): Well within budget
+  - **Moderate** (amber, 50-70%): Normal usage
+  - **High** (orange, 70-85%): Approaching limit
+  - **Critical** (red, ≥85%): Critical usage
+- **Scale & Ticks**: 5 scale marks (0%, 25%, 50%, 75%, 100%) with angle-corrected labels around the gauge perimeter.
+- **Utilization Breakdown**: Displays current and maximum instruction counts in compact notation (K, M, B suffixes) below the gauge.
+- **Responsive Design**: Maintains square aspect ratio with mobile-friendly proportions; max-width constraint on larger screens.
+- **Entrance Animations**: Staggered opacity/scale transitions on component mount for smooth visual introduction.
+
+**Unit Test Coverage (16 tests):**
+- Severity level calculation and boundary conditions (0%, 50%, 70%, 85%, 100%)
+- Color mapping (needle color, zone gradient, severity label)
+- Needle rotation mathematics (-90° to +90°)
+- Utilization clamping (prevents out-of-range values)
+- Percentage and instruction count formatting
+- Scale tick mark generation
+- Animation timing configuration
+- Responsive sizing (aspect-square)
+- Props validation and combinations
+- Gradient definitions and labels
+
+The gauge automatically calculates utilization based on a 10M instruction limit (configurable via props), making it easy to visualize relative CPU pressure across contract executions.
+
+---
+
+## 12. RequestQueueManager (issue #742)
+
+`RequestQueueManager` is the single, shared client-side queue for outbound
+requests (simulation, analysis, RPC calls). It serializes work, enforces a
+rate limit, and persists pending jobs so they can be restored after a reload.
+**Do not reimplement queueing, throttling or retry logic in components** —
+import the singleton instead.
+
+| File | Role |
+| --- | --- |
+| `lib/requestQueue.ts` | `RequestQueueManager` class, `simulationQueueManager` singleton, `wrapWithRateLimit` helper |
+| `lib/requestQueue.test.cjs` | Unit tests for ordering, rate limiting, restore and clearing |
+
+### Configuration
+
+Options are passed to the `RequestQueueManager` constructor; every field is
+optional and falls back to the default shown below.
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `maxRequestsPerSecond` | `number` | `5` | Maximum number of requests started per rolling one-second window |
+| `storageKey` | `string` | `'sky-moon-scope:request-queue'` | LocalStorage key used to persist pending requests for `restorePending()` |
+| `maxRetries` | `number` | `3` | Attempts per request before it is rejected |
+| `retryDelayMs` | `number` | `1000` | Base delay between retries (exponential backoff) |
+
+### Public API
+
+| Member | Signature | Returns | Description |
+| --- | --- | --- | --- |
+| `enqueue` | `enqueue<T>(request: () => Promise<T>, options?: EnqueueOptions): Promise<T>` | `Promise<T>` | Adds a request to the queue. Resolves with the request's result, rejects with its error once retries are exhausted. |
+| `registerRestoreHandler` | `registerRestoreHandler(type: string, handler: RestoreHandler): void` | `void` | Registers the function used to replay a persisted request of the given `type` after a reload. |
+| `restorePending` | `restorePending(): Promise<void>` | `Promise<void>` | Re-enqueues every persisted request whose `type` has a registered handler. Unknown types are dropped. |
+| `getQueueLength` | `getQueueLength(): number` | `number` | Number of requests waiting to start (excludes the one currently running). |
+| `isProcessing` | `isProcessing(): boolean` | `boolean` | `true` while any request is running or queued. |
+| `clear` | `clear(): void` | `void` | Drops all queued requests and clears the persisted list. The in-flight request is allowed to finish. |
+
+### Singleton and helper
+
+- `simulationQueueManager` — a pre-configured `RequestQueueManager` instance
+  shared by the app. Use it for every simulation/analysis request so the rate
+  limit is global rather than per component.
+- `wrapWithRateLimit(fn, manager?)` — wraps an async function so each call is
+  routed through the queue (defaults to `simulationQueueManager`) and returns a
+  function with the same signature and return type.
+
+### Integration example
+
+```ts
+import {
+  simulationQueueManager,
+  wrapWithRateLimit,
+} from '../lib/requestQueue';
+
+// 1. Register how a persisted request is replayed after a page reload.
+simulationQueueManager.registerRestoreHandler('simulate', async (payload) => {
+  await runSimulation(payload);
+});
+
+// 2. Enqueue work — ordering and rate limiting are handled for you.
+async function simulate(contractId: string) {
+  try {
+    const result = await simulationQueueManager.enqueue(
+      () => fetch(`/api/simulate/${contractId}`).then((r) => r.json()),
+      { type: 'simulate', payload: { contractId } },
+    );
+    return result;
+  } catch (err) {
+    // Rejected after retries are exhausted.
+    console.error('Simulation failed', err);
+    throw err;
+  }
+}
+
+// 3. Or wrap an existing async function in one line.
+const throttledSimulate = wrapWithRateLimit(simulate);
+
+// 4. On app start, replay anything that was pending before the reload.
+void simulationQueueManager.restorePending();
+```
+
+`enqueue` preserves FIFO order, starts at most `maxRequestsPerSecond`
+requests per second, and retries failures with exponential backoff. Passing
+`type` and `payload` in `EnqueueOptions` is what makes a request eligible for
+persistence and later restoration.
