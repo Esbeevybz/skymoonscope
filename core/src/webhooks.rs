@@ -159,6 +159,63 @@ struct DeliveryPayload<'a> {
     event: &'a ContractEvent,
 }
 
+/// Environment variable controlling whether `source_account` fields in event
+/// payloads are replaced with a hash before delivery. Defaults to `true`.
+pub const REDACT_SOURCE_ACCOUNT_ENV: &str = "WEBHOOK_REDACT_SOURCE_ACCOUNT";
+
+/// Returns whether source-account redaction is enabled. Defaults to `true`
+/// when the environment variable is unset or unparseable.
+pub fn redact_source_account_enabled() -> bool {
+    std::env::var(REDACT_SOURCE_ACCOUNT_ENV)
+        .ok()
+        .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(true)
+}
+
+/// Hashes a source account identifier so webhook consumers never receive the
+/// raw PII value.
+pub fn hash_source_account(account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(account.as_bytes());
+    format!("sha256:{}", hex::encode(digest))
+}
+
+/// Recursively replaces any `source_account` string field in a JSON value with
+/// its hash. Non-string values are left untouched.
+fn redact_source_accounts(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(account)) = map.get("source_account") {
+                let hashed = hash_source_account(account);
+                map.insert("source_account".to_string(), Value::String(hashed));
+            }
+            for child in map.values_mut() {
+                redact_source_accounts(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_source_accounts(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns a copy of the event with `source_account` fields redacted when
+/// redaction is enabled.
+fn event_for_delivery(event: &ContractEvent, redact: bool) -> ContractEvent {
+    let mut event = event.clone();
+    if redact {
+        redact_source_accounts(&mut event.payload);
+    }
+    event
+}
+
 #[derive(Clone, Default)]
 pub struct SubscriptionRegistry {
     subscriptions: Arc<RwLock<HashMap<Uuid, ContractSubscription>>>,
@@ -340,10 +397,11 @@ async fn deliver(
     event: &ContractEvent,
 ) -> Result<(), WebhookError> {
     let delivery_id = Uuid::new_v4();
+    let redacted_event = event_for_delivery(event, redact_source_account_enabled());
     let body = serde_json::to_vec(&DeliveryPayload {
         delivery_id,
         subscription_id: subscription.id,
-        event,
+        event: &redacted_event,
     })?;
     let mut last_error = "delivery was not attempted".to_string();
     let mut attempts = 0;
@@ -615,6 +673,42 @@ mod tests {
         let result: Result<ContractSubscription, _> = serde_json::from_str(json);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("callback_url must use http or https"));
+    }
+
+    #[test]
+    fn redaction_hashes_source_account_recursively() {
+        let mut payload = json!({
+            "source_account": "GABC123",
+            "nested": {"source_account": "GDEF456", "amount": "42"},
+            "items": [{"source_account": "GHIJ789"}]
+        });
+        redact_source_accounts(&mut payload);
+
+        assert_eq!(payload["source_account"], json!(hash_source_account("GABC123")));
+        assert_eq!(
+            payload["nested"]["source_account"],
+            json!(hash_source_account("GDEF456"))
+        );
+        assert_eq!(payload["nested"]["amount"], json!("42"));
+        assert_eq!(
+            payload["items"][0]["source_account"],
+            json!(hash_source_account("GHIJ789"))
+        );
+    }
+
+    #[test]
+    fn event_for_delivery_respects_redaction_flag() {
+        let mut ev = event("transfer");
+        ev.payload = json!({"source_account": "GABC123"});
+
+        let redacted = event_for_delivery(&ev, true);
+        assert_eq!(
+            redacted.payload["source_account"],
+            json!(hash_source_account("GABC123"))
+        );
+
+        let raw = event_for_delivery(&ev, false);
+        assert_eq!(raw.payload["source_account"], json!("GABC123"));
     }
 
     #[tokio::test]

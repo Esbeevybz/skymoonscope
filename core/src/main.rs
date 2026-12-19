@@ -239,6 +239,86 @@ struct AppConfig {
     /// Default 300 (5 minutes).
     #[serde(default = "default_circuit_breaker_cooldown_secs")]
     circuit_breaker_cooldown_secs: u64,
+    /// When true, every response carries the `Strict-Transport-Security`
+    /// header (issue #757). Env: `HTTPS_ONLY`. Default false.
+    #[serde(default = "default_https_only")]
+    https_only: bool,
+}
+
+fn default_https_only() -> bool {
+    false
+}
+
+/// Value of the HSTS header emitted when `HTTPS_ONLY=true` (issue #757).
+const HSTS_HEADER_VALUE: &str = "max-age=63072000; includeSubDomains";
+
+/// Middleware that injects the `Strict-Transport-Security` header on every
+/// response when `HTTPS_ONLY=true` (issue #757).
+async fn hsts_middleware(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(
+        HeaderName::from_static("strict-transport-security"),
+        HeaderValue::from_static(HSTS_HEADER_VALUE),
+    );
+    response
+}
+
+/// Returns the HSTS layer when `HTTPS_ONLY=true`, otherwise a pass-through.
+fn hsts_layer(https_only: bool) -> middleware::FromFnLayer<
+    fn(
+        axum::extract::Request,
+        middleware::Next,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = axum::response::Response>
+                + Send
+                + 'static,
+        >,
+    >,
+    (),
+    axum::extract::Request,
+> {
+    fn hsts_fn(
+        req: axum::extract::Request,
+        next: middleware::Next,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = axum::response::Response>
+                + Send
+                + 'static,
+        >,
+    > {
+        Box::pin(hsts_middleware(req, next))
+    }
+
+    fn passthrough_fn(
+        req: axum::extract::Request,
+        next: middleware::Next,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = axum::response::Response>
+                + Send
+                + 'static,
+        >,
+    > {
+        Box::pin(async move { next.run(req).await })
+    }
+
+    let f: fn(
+        axum::extract::Request,
+        middleware::Next,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = axum::response::Response>
+                + Send
+                + 'static,
+        >,
+    > = if https_only { hsts_fn } else { passthrough_fn };
+
+    middleware::from_fn(f)
 }
 
 fn default_health_check_interval() -> u64 {
@@ -3711,6 +3791,10 @@ mod tests {
     }
 
     fn build_test_app() -> Router {
+        build_test_app_with_hsts(false)
+    }
+
+    fn build_test_app_with_hsts(https_only: bool) -> Router {
         use std::sync::Arc;
         let event_pool = Arc::new(EventWorkerPool::new(4).unwrap());
         let app_state = Arc::new(AppState {
@@ -3743,7 +3827,67 @@ mod tests {
             .layer(Extension(auth_state))
             .layer(Extension(webhook_validation::InboundWebhookSecret(webhook_secret)))
             .layer(Extension(webhook_validation::InboundWebhookNonceCache::default()))
+            .layer(hsts_layer(https_only))
             .with_state(app_state)
+    }
+
+    #[tokio::test]
+    async fn test_hsts_header_present_when_https_only_enabled() {
+        use axum::body::Body;
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_test_app_with_hsts(true);
+        let wasm_b64 = BASE64.encode(minimal_wasm_bytes());
+        let body = serde_json::json!({
+            "wasm_bytes": wasm_b64,
+            "function_name": "add",
+            "args": []
+        });
+        let token = make_jwt("test-secret");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/analyze/wasm/profile")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("strict-transport-security")
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=63072000; includeSubDomains")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hsts_header_absent_when_https_only_disabled() {
+        use axum::body::Body;
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_test_app_with_hsts(false);
+        let wasm_b64 = BASE64.encode(minimal_wasm_bytes());
+        let body = serde_json::json!({
+            "wasm_bytes": wasm_b64,
+            "function_name": "add",
+            "args": []
+        });
+        let token = make_jwt("test-secret");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/analyze/wasm/profile")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("strict-transport-security").is_none());
     }
 
     fn make_jwt(secret: &str) -> String {

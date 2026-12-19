@@ -66,6 +66,67 @@ pub const DEFAULT_WRITE_MAX_BACKOFF: Duration = Duration::from_millis(500);
 pub const DEFAULT_DEAD_LETTER_CAPACITY: usize = 256;
 /// Default number of consecutive exhausted writes before an alarm is raised.
 pub const DEFAULT_ALARM_AFTER_CONSECUTIVE_FAILURES: u64 = 5;
+/// Environment variable controlling whether the raw `source_account` field is
+/// redacted (replaced with a stable hash) in fee-collector webhook payloads.
+///
+/// Defaults to `true` when unset or unparseable. Set to `false` only when
+/// webhook consumers explicitly require the raw account identifier.
+pub const ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT: &str = "WEBHOOK_REDACT_SOURCE_ACCOUNT";
+
+/// Read [`ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT`], defaulting to `true`.
+pub fn webhook_redact_source_account_from_env() -> bool {
+    std::env::var(ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT)
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
+        .unwrap_or(true)
+}
+
+/// Replace a raw `source_account` value with a stable, non-reversible hash.
+///
+/// The hash is deterministic for a given input so webhook consumers can still
+/// correlate events for the same account without ever seeing the raw address.
+pub fn redact_source_account(source_account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(source_account.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("redacted:{}", &hex[..16])
+}
+
+/// Build the webhook payload for a fee record, redacting `source_account`
+/// when `redact` is enabled.
+///
+/// Payload fields:
+/// - `ledger_sequence`, `collected_at`, `base_reserve`, `base_fee`,
+///   `max_fee`, `fee_charged`, `transaction_count`, `ledger_close_time`
+/// - `source_account`: the raw account when redaction is disabled, otherwise
+///   a stable `redacted:<hash>` value.
+pub fn build_fee_webhook_payload(
+    sample: &LedgerFeeSample,
+    source_account: Option<&str>,
+    redact: bool,
+) -> serde_json::Value {
+    let source_account = source_account.map(|account| {
+        if redact {
+            redact_source_account(account)
+        } else {
+            account.to_string()
+        }
+    });
+
+    serde_json::json!({
+        "ledger_sequence": sample.ledger_sequence,
+        "collected_at": sample.collected_at,
+        "base_reserve": sample.base_reserve,
+        "base_fee": sample.base_fee,
+        "max_fee": sample.max_fee,
+        "fee_charged": sample.fee_charged,
+        "transaction_count": sample.transaction_count,
+        "ledger_close_time": sample.ledger_close_time,
+        "source_account": source_account,
+    })
+}
 
 /// Tuning for the bounded retry + dead-letter behaviour around
 /// fee-record persistence.
@@ -204,6 +265,9 @@ pub struct FeeCollector {
     consecutive_store_failures: AtomicU64,
     /// Count of `sys_alarms` alerts raised by the dead-letter path.
     alarms_raised: AtomicU64,
+    /// Whether webhook payloads replace the raw `source_account` with a hash.
+    /// Controlled by [`ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT`] (default `true`).
+    webhook_redact_source_account: bool,
 }
 
 impl FeeCollector {
@@ -231,9 +295,32 @@ impl FeeCollector {
             dead_letters_dropped: AtomicU64::new(0),
             consecutive_store_failures: AtomicU64::new(0),
             alarms_raised: AtomicU64::new(0),
+            webhook_redact_source_account: webhook_redact_source_account_from_env(),
             metrics,
             leader_lock,
         }
+    }
+
+    /// Override whether webhook payloads redact `source_account`
+    /// (defaults to [`ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT`], which is `true`).
+    pub fn with_webhook_redact_source_account(mut self, redact: bool) -> Self {
+        self.webhook_redact_source_account = redact;
+        self
+    }
+
+    /// Whether webhook payloads currently redact `source_account`.
+    pub fn webhook_redact_source_account(&self) -> bool {
+        self.webhook_redact_source_account
+    }
+
+    /// Build a fee webhook payload for `sample`, applying the configured
+    /// `source_account` redaction.
+    pub fn webhook_payload(
+        &self,
+        sample: &LedgerFeeSample,
+        source_account: Option<&str>,
+    ) -> serde_json::Value {
+        build_fee_webhook_payload(sample, source_account, self.webhook_redact_source_account)
     }
 
     /// Override the bounded-retry / dead-letter policy (defaults to
@@ -975,6 +1062,37 @@ mod tests {
         assert_eq!(config.collection_interval_secs, 5);
         assert_eq!(config.batch_size, 10);
         assert_eq!(config.request_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn webhook_payload_redacts_source_account_by_default() {
+        let sample = sample(7);
+        let payload = build_fee_webhook_payload(&sample, Some("GRAWACCOUNT"), true);
+
+        let account = payload["source_account"].as_str().unwrap();
+        assert!(account.starts_with("redacted:"));
+        assert!(!account.contains("GRAWACCOUNT"));
+        assert_eq!(payload["ledger_sequence"], 7);
+    }
+
+    #[test]
+    fn webhook_payload_keeps_source_account_when_redaction_disabled() {
+        let sample = sample(8);
+        let payload = build_fee_webhook_payload(&sample, Some("GRAWACCOUNT"), false);
+
+        assert_eq!(payload["source_account"], "GRAWACCOUNT");
+    }
+
+    #[test]
+    fn redaction_is_stable_for_same_account() {
+        assert_eq!(
+            redact_source_account("GRAWACCOUNT"),
+            redact_source_account("GRAWACCOUNT")
+        );
+        assert_ne!(
+            redact_source_account("GRAWACCOUNT"),
+            redact_source_account("GOTHERACCOUNT")
+        );
     }
 
     #[test]
