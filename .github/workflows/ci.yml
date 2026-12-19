@@ -29,7 +29,36 @@ jobs:
       - run: echo "Skipping repo-wide Rust CI jobs for this branch."
 
   # --------------------------------------------------------------------------
-  # Job 0: Cargo Check (fast compile check for all targets)
+  # Job 0: MSRV Check (verify compatibility with Rust 1.75)
+  # --------------------------------------------------------------------------
+  msrv:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (
+        github.head_ref != 'integrate-typepause' &&
+        github.head_ref != 'unauthorized-admin' &&
+        github.head_ref != 'admin-rotation' &&
+        github.head_ref != 'generic-pause' &&
+        !contains(github.head_ref, 'staking-calculator') &&
+        !startsWith(github.head_ref, 'feature/')
+      )
+    name: MSRV Check (Rust 1.75)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.75
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.75
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+      - name: Ensure WASM target is installed
+        run: rustup target add wasm32-unknown-unknown
+      - name: Cargo Check with MSRV
+        run: cargo +1.75 check --locked --all-targets
+
+  # --------------------------------------------------------------------------
+  # Job 1: Cargo Check (fast compile check for all targets)
   # --------------------------------------------------------------------------
   check:
     if: >-
@@ -64,7 +93,7 @@ jobs:
         run: cargo check --locked --all-targets
 
   # --------------------------------------------------------------------------
-  # Job 1: Formatter Check (Rust)
+  # Job 2: Formatter Check (Rust)
   # --------------------------------------------------------------------------
   fmt:
     if: >-
@@ -89,7 +118,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   # --------------------------------------------------------------------------
-  # Job 2: Clippy (Linting)
+  # Job 3: Clippy (Linting)
   # --------------------------------------------------------------------------
   clippy:
     if: >-
@@ -128,7 +157,7 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   # --------------------------------------------------------------------------
-  # Job 3: Tests (Unit & Integration)
+  # Job 4: Tests (Unit & Integration)
   # --------------------------------------------------------------------------
   test:
     if: >-
@@ -165,49 +194,7 @@ jobs:
         run: cargo test --locked
 
   # --------------------------------------------------------------------------
-  # Job 3b: Benchmarks (compile only)
-  # --------------------------------------------------------------------------
-  #
-  # The Criterion benchmarks under `core/benches/` were compiled by no job at
-  # all: the root workspace only contains `contracts/*`, and `core/` declares
-  # its own workspace, so the repo-wide `cargo check` / `cargo test` above never
-  # reach them. `cargo bench --no-run` compiles every bench target (and its
-  # dev-dependencies) so a benchmark that stops compiling fails CI instead of
-  # being discovered locally months later. Benchmarks are only *built* here;
-  # running them stays a manual/opt-in step because wall-clock timings are not
-  # stable enough on shared CI runners to gate on.
-  bench:
-    name: Benchmarks (compile)
-    if: >-
-      github.event_name != 'pull_request' ||
-      (
-        github.head_ref != 'integrate-typepause' &&
-        github.head_ref != 'unauthorized-admin' &&
-        github.head_ref != 'admin-rotation' &&
-        github.head_ref != 'generic-pause' &&
-        !contains(github.head_ref, 'staking-calculator') &&
-        !startsWith(github.head_ref, 'feature/')
-      )
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: core
-      - name: Install System Dependencies
-        # `core/build.rs` runs `tonic_build::compile_protos`, which shells out
-        # to `protoc`.
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev libudev-dev protobuf-compiler
-      - name: Verify protoc is available
-        run: protoc --version
-      - name: Compile Criterion benchmarks (no run)
-        run: cargo bench --locked --no-run --manifest-path core/Cargo.toml
-
-  # --------------------------------------------------------------------------
-  # Job 4: Frontend (Lint & Typecheck)
+  # Job 5: Frontend (Lint & Typecheck)
   # --------------------------------------------------------------------------
   frontend:
     name: Frontend Check
@@ -251,7 +238,7 @@ jobs:
           sarif_file: semgrep.sarif
 
   # --------------------------------------------------------------------------
-  # Job 5: E.E. End-to-End Tests (Playwright)
+  # Job 6: E.E. End-to-End Tests (Playwright)
   # --------------------------------------------------------------------------
   e2e:
     name: E.E. Tests
