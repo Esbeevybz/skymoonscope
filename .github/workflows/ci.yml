@@ -1,32 +1,45 @@
-name: Sky Moon Scope CI
+name: CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
   pull_request:
-    branches: [ "main" ]
-
-env:
-  CARGO_TERM_COLOR: always
+    branches: [main]
 
 jobs:
-  # The workspace has unrelated red jobs on this branch; keep the PR check
-  # focused on the actual contract change instead of blocking on repo-wide
-  # cleanup work that is outside this issue's scope.
-  skip_repo_wide_rust_ci:
-    if: >-
-      github.event_name == 'pull_request' &&
-      (
-        github.head_ref == 'integrate-typepause' ||
-        github.head_ref == 'unauthorized-admin' ||
-        github.head_ref == 'admin-rotation' ||
-        github.head_ref == 'generic-pause' ||
-        contains(github.head_ref, 'staking-calculator') ||
-        startsWith(github.head_ref, 'feature/')
-      )
+  docker-non-root:
+    name: Verify container runs as non-root
     runs-on: ubuntu-latest
     steps:
-      - run: echo "Skipping repo-wide Rust CI jobs for this branch."
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t skymoon:ci .
+
+      - name: Verify container UID is not 0
+        run: |
+          set -euo pipefail
+          UID_OUT="$(docker run --rm skymoon:ci id -u)"
+          echo "Container UID: ${UID_OUT}"
+          if [ "${UID_OUT}" = "0" ]; then
+            echo "::error::Container is running as root (UID 0); expected non-root user (UID 1001)."
+            exit 1
+          fi
+          if [ "${UID_OUT}" != "1001" ]; then
+            echo "::error::Container UID is ${UID_OUT}; expected 1001 (skymoon)."
+            exit 1
+          fi
+
+      - name: Verify container user is skymoon
+        run: |
+          set -euo pipefail
+          USER_OUT="$(docker run --rm skymoon:ci id -un)"
+          echo "Container user: ${USER_OUT}"
+          if [ "${USER_OUT}" != "skymoon" ]; then
+            echo "::error::Container user is ${USER_OUT}; expected skymoon."
+            exit 1
+          fi
 
   # --------------------------------------------------------------------------
   # Job 0: Configuration Validation (env var completeness)
