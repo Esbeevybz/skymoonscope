@@ -85,6 +85,10 @@ impl ContractRegister {
     ) -> Result<(), ContractRegistryError> {
         let contract_id = contract_id.into();
 
+        if contract_id.trim().is_empty() {
+            return Err(ContractRegistryError::InvalidContractId(contract_id));
+        }
+
         if self.entries.contains_key(&contract_id) {
             return Err(ContractRegistryError::Conflict {
                 contract_id: contract_id.clone(),
@@ -172,6 +176,9 @@ impl ContractRegister {
     }
 
     pub fn expected_hash(&self, contract_id: &str) -> Option<&str> {
+        if contract_id.trim().is_empty() {
+            return None;
+        }
         self.entries.get(contract_id).map(String::as_str)
     }
 
@@ -321,6 +328,10 @@ pub enum ContractRegistryError {
     InvalidWhitelist(String),
     #[error("contract {0} is not present in the verified contract register")]
     NotWhitelisted(String),
+    /// The supplied `contract_id` was empty or whitespace-only. HTTP callers
+    /// should surface this as `400 Bad Request`.
+    #[error("invalid contract id: {0:?}")]
+    InvalidContractId(String),
     #[error(
         "bytecode hash mismatch for contract {contract_id}: expected {expected}, found {actual} \
          — possible spoofed proxy contract"
@@ -370,6 +381,14 @@ pub async fn verify_bytecode<S: ContractBytecodeSource>(
     registry: &ContractRegister,
     contract_id: &str,
 ) -> Result<(), ContractRegistryError> {
+    // Reject empty/whitespace-only ids up front: an empty id would otherwise
+    // miss the whitelist lookup and, in permissive mode, be accepted.
+    if contract_id.trim().is_empty() {
+        return Err(ContractRegistryError::InvalidContractId(
+            contract_id.to_string(),
+        ));
+    }
+
     let expected = match registry.expected_hash(contract_id) {
         Some(hash) => hash.to_string(),
         None => {
@@ -501,6 +520,24 @@ mod tests {
 
         let err = verify_bytecode(&source, &registry, "CGOOD").await.unwrap_err();
         assert!(matches!(err, ContractRegistryError::NotWhitelisted(id) if id == "CGOOD"));
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_and_whitespace_contract_ids() {
+        let source = FakeSource {
+            wasm_by_contract: HashMap::new(),
+        };
+        let registry = ContractRegister::unconfigured();
+
+        for bad_id in ["", "   ", "\t\n"] {
+            let err = verify_bytecode(&source, &registry, bad_id)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ContractRegistryError::InvalidContractId(_)),
+                "expected InvalidContractId for {bad_id:?}, got {err}"
+            );
+        }
     }
 
     #[tokio::test]

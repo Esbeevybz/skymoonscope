@@ -35,7 +35,7 @@ use axum::{
     async_trait,
     body::Bytes,
     extract::{FromRequest, Request},
-    http::StatusCode,
+    http::{header::CONTENT_TYPE, StatusCode},
     response::{IntoResponse, Response},
     Extension,
 };
@@ -135,6 +135,23 @@ where
     type Rejection = WebhookValidationError;
 
     async fn from_request(mut req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // 0. Enforce a JSON Content-Type before touching the body, so non-JSON
+        //    payloads never reach a JSON parser.
+        let content_type = req
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(WebhookValidationError::UnsupportedMediaType)?;
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if media_type != "application/json" {
+            return Err(WebhookValidationError::UnsupportedMediaType);
+        }
+
         // 1. Resolve the shared secret: check Extensions, fallback to environment variable.
         let secret = if let Some(InboundWebhookSecret(s)) =
             req.extensions().get::<InboundWebhookSecret>().cloned()
@@ -270,6 +287,8 @@ pub enum WebhookValidationError {
     MissingNonceCache,
     /// The delivery nonce was already accepted during the replay window.
     NonceAlreadyUsed,
+    /// The request `Content-Type` was missing or not `application/json`.
+    UnsupportedMediaType,
 }
 
 impl IntoResponse for WebhookValidationError {
@@ -306,6 +325,10 @@ impl IntoResponse for WebhookValidationError {
             Self::NonceAlreadyUsed => (
                 StatusCode::UNAUTHORIZED,
                 "Webhook delivery nonce has already been used".to_string(),
+            ),
+            Self::UnsupportedMediaType => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json".to_string(),
             ),
         };
 
@@ -359,6 +382,7 @@ mod tests {
             let req = Request::builder()
                 .method("POST")
                 .uri("/test")
+                .header(CONTENT_TYPE, "application/json")
                 .header(TIMESTAMP_HEADER, &timestamp)
                 .header(SIGNATURE_HEADER, &signature)
                 .header(DELIVERY_HEADER, "configured-tolerance")
@@ -449,6 +473,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/test")
+            .header(CONTENT_TYPE, "application/json")
             .header(TIMESTAMP_HEADER, &ts)
             .header(SIGNATURE_HEADER, &sig)
             .header(DELIVERY_HEADER, "some-uuid")
@@ -457,6 +482,101 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn extractor_accepts_json_content_type_with_charset() {
+        let secret = Arc::new(SECRET.to_string());
+        let app = Router::new()
+            .route(
+                "/test",
+                post(|ValidatedWebhook(_): ValidatedWebhook| async move { StatusCode::OK }),
+            )
+            .layer(Extension(InboundWebhookSecret(secret)))
+            .layer(Extension(InboundWebhookNonceCache::default()));
+
+        let ts = now_str();
+        let sig = format!("sha256={}", sign(SECRET, &ts, BODY));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/test")
+            .header(CONTENT_TYPE, "application/json; charset=utf-8")
+            .header(TIMESTAMP_HEADER, &ts)
+            .header(SIGNATURE_HEADER, &sig)
+            .header(DELIVERY_HEADER, "json-with-charset")
+            .body(Body::from(BODY))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn extractor_rejects_non_json_content_types() {
+        for (content_type, payload) in [
+            (
+                "multipart/form-data; boundary=----WebKitFormBoundary",
+                b"--boundary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--boundary--".as_slice(),
+            ),
+            ("text/plain", b"not json at all".as_slice()),
+        ] {
+            let secret = Arc::new(SECRET.to_string());
+            let app = Router::new()
+                .route(
+                    "/test",
+                    post(|ValidatedWebhook(_): ValidatedWebhook| async move { StatusCode::OK }),
+                )
+                .layer(Extension(InboundWebhookSecret(secret)))
+                .layer(Extension(InboundWebhookNonceCache::default()));
+
+            let ts = now_str();
+            let sig = format!("sha256={}", sign(SECRET, &ts, payload));
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/test")
+                .header(CONTENT_TYPE, content_type)
+                .header(TIMESTAMP_HEADER, &ts)
+                .header(SIGNATURE_HEADER, &sig)
+                .header(DELIVERY_HEADER, "non-json")
+                .body(Body::from(payload.to_vec()))
+                .unwrap();
+
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected 415 for Content-Type {content_type}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn extractor_rejects_missing_content_type() {
+        let secret = Arc::new(SECRET.to_string());
+        let app = Router::new()
+            .route(
+                "/test",
+                post(|ValidatedWebhook(_): ValidatedWebhook| async move { StatusCode::OK }),
+            )
+            .layer(Extension(InboundWebhookSecret(secret)))
+            .layer(Extension(InboundWebhookNonceCache::default()));
+
+        let ts = now_str();
+        let sig = format!("sha256={}", sign(SECRET, &ts, BODY));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/test")
+            .header(TIMESTAMP_HEADER, &ts)
+            .header(SIGNATURE_HEADER, &sig)
+            .header(DELIVERY_HEADER, "missing-content-type")
+            .body(Body::from(BODY))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     #[tokio::test]
@@ -476,6 +596,7 @@ mod tests {
             Request::builder()
                 .method("POST")
                 .uri("/test")
+                .header(CONTENT_TYPE, "application/json")
                 .header(TIMESTAMP_HEADER, &ts)
                 .header(SIGNATURE_HEADER, &sig)
                 .header(DELIVERY_HEADER, "reused-delivery-id")
@@ -508,6 +629,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/test")
+            .header(CONTENT_TYPE, "application/json")
             .header(TIMESTAMP_HEADER, &ts)
             .header(DELIVERY_HEADER, "some-uuid")
             .body(Body::from(BODY))
@@ -520,6 +642,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/test")
+            .header(CONTENT_TYPE, "application/json")
             .header(TIMESTAMP_HEADER, &ts)
             .header(SIGNATURE_HEADER, &sig)
             .body(Body::from(BODY))
@@ -553,6 +676,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/test")
+            .header(CONTENT_TYPE, "application/json")
             .header(TIMESTAMP_HEADER, &expired_ts)
             .header(SIGNATURE_HEADER, &sig)
             .header(DELIVERY_HEADER, "some-uuid")
