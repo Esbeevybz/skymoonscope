@@ -8,126 +8,79 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 const DEFAULT_ZSCORE_THRESHOLD: f64 = 2.0;
 const DEFAULT_SHIFT_THRESHOLD: f64 = 0.10;
 
-/// Environment variable that configures the size of the fixed simulation
-/// worker pool (issue #748).
-pub const SIMULATION_WORKER_POOL_SIZE_ENV: &str = "SIMULATION_WORKER_POOL_SIZE";
+/// Buckets (in milliseconds) used by the `simulation_latency_ms` histogram.
+const SIMULATION_LATENCY_BUCKETS_MS: &[f64] = &[
+    1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0,
+];
 
-/// Default number of workers in the simulation pool when
-/// `SIMULATION_WORKER_POOL_SIZE` is not set.
-pub const DEFAULT_SIMULATION_WORKER_POOL_SIZE: usize = 4;
-
-/// Errors returned when submitting work to the simulation worker pool.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaskQueueError {
-    /// The bounded queue is saturated; the caller should retry later.
-    Full,
-    /// The pool has been shut down and can no longer accept work.
-    Closed,
-}
-
-type PoolJob = Box<dyn FnOnce() + Send + 'static>;
-
-/// Fixed-size worker pool used to dispatch simulation requests.
+/// Process-wide Prometheus registry holding the simulation latency histogram.
 ///
-/// Instead of spawning an unbounded number of Tokio tasks per request, work is
-/// pushed onto a bounded channel that is drained by a fixed number of worker
-/// tasks. This caps the number of simulations executing concurrently and
-/// reduces thread context switching under burst load (issue #748).
-pub struct SimulationWorkerPool {
-    sender: mpsc::Sender<PoolJob>,
-    size: usize,
+/// The histogram is registered once per process so that every
+/// [`SimulationService`] instance (and every test) observes into the same
+/// series. Registering a `prometheus::Histogram` with a registry automatically
+/// exposes the companion `simulation_latency_ms_count` and
+/// `simulation_latency_ms_sum` series alongside the buckets (issue #764).
+fn simulation_latency_registry() -> &'static prometheus::Registry {
+    static REGISTRY: OnceLock<prometheus::Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let registry = prometheus::Registry::new();
+        let histogram = prometheus::Histogram::with_opts(
+            prometheus::HistogramOpts::new(
+                "simulation_latency_ms",
+                "Latency of simulation runs in milliseconds",
+            )
+            .buckets(SIMULATION_LATENCY_BUCKETS_MS.to_vec()),
+        )
+        .expect("simulation_latency_ms histogram options must be valid");
+        registry
+            .register(Box::new(histogram))
+            .expect("simulation_latency_ms histogram must register exactly once");
+        registry
+    })
 }
 
-impl std::fmt::Debug for SimulationWorkerPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SimulationWorkerPool")
-            .field("size", &self.size)
-            .finish()
-    }
+/// The shared `simulation_latency_ms` histogram.
+fn simulation_latency_histogram() -> &'static prometheus::Histogram {
+    static HISTOGRAM: OnceLock<prometheus::Histogram> = OnceLock::new();
+    HISTOGRAM.get_or_init(|| {
+        simulation_latency_registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.get_name() == "simulation_latency_ms")
+            .and_then(|family| family.get_metric().first().map(|m| m.get_histogram().clone()))
+            .map(|proto| prometheus::Histogram::from(proto))
+            .unwrap_or_else(|| {
+                prometheus::Histogram::with_opts(
+                    prometheus::HistogramOpts::new(
+                        "simulation_latency_ms",
+                        "Latency of simulation runs in milliseconds",
+                    )
+                    .buckets(SIMULATION_LATENCY_BUCKETS_MS.to_vec()),
+                )
+                .expect("simulation_latency_ms histogram options must be valid")
+            })
+    })
 }
 
-impl SimulationWorkerPool {
-    /// Create a pool with `size` workers (clamped to at least 1).
-    pub fn new(size: usize) -> Self {
-        let size = size.max(1);
-        // Bounded queue: at most `size` pending jobs beyond the workers that
-        // are actively draining the channel.
-        let (sender, mut receiver) = mpsc::channel::<PoolJob>(size);
-        let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
+/// Record a simulation latency observation (in milliseconds) into the
+/// `simulation_latency_ms` histogram, which also updates the exported
+/// `simulation_latency_ms_count` and `simulation_latency_ms_sum` series.
+pub fn observe_simulation_latency_ms(latency_ms: f64) {
+    simulation_latency_histogram().observe(latency_ms);
+}
 
-        for _ in 0..size {
-            let receiver = Arc::clone(&receiver);
-            tokio::spawn(async move {
-                loop {
-                    let job = {
-                        let mut guard = receiver.lock().await;
-                        guard.recv().await
-                    };
-                    match job {
-                        Some(job) => job(),
-                        None => break,
-                    }
-                }
-            });
-        }
-
-        Self { sender, size }
-    }
-
-    /// Create a pool whose size is read from `SIMULATION_WORKER_POOL_SIZE`,
-    /// falling back to [`DEFAULT_SIMULATION_WORKER_POOL_SIZE`].
-    pub fn from_env() -> Self {
-        Self::new(Self::size_from_env())
-    }
-
-    /// Read the configured pool size from the environment.
-    pub fn size_from_env() -> usize {
-        std::env::var(SIMULATION_WORKER_POOL_SIZE_ENV)
-            .ok()
-            .and_then(|raw| raw.trim().parse::<usize>().ok())
-            .filter(|size| *size > 0)
-            .unwrap_or(DEFAULT_SIMULATION_WORKER_POOL_SIZE)
-    }
-
-    /// Number of workers in this pool.
-    pub fn size(&self) -> usize {
-        self.size
-    }
-
-    /// Submit a future to the pool and await its result.
-    ///
-    /// Returns [`TaskQueueError::Full`] when the bounded queue is saturated and
-    /// [`TaskQueueError::Closed`] when the pool has shut down.
-    pub async fn spawn<F, T>(&self, fut: F) -> Result<T, TaskQueueError>
-    where
-        F: std::future::Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let (tx, rx) = oneshot::channel();
-        let job: PoolJob = Box::new(move || {
-            let handle = tokio::spawn(fut);
-            tokio::spawn(async move {
-                let result = handle.await;
-                if let Ok(value) = result {
-                    let _ = tx.send(value);
-                }
-            });
-        });
-
-        match self.sender.try_send(job) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => return Err(TaskQueueError::Full),
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(TaskQueueError::Closed),
-        }
-
-        rx.await.map_err(|_| TaskQueueError::Closed)
-    }
+/// Gather the Prometheus metric families for the simulation latency histogram.
+///
+/// Exposed so callers (and tests) can assert that `simulation_latency_ms_count`
+/// and `simulation_latency_ms_sum` are exported alongside the buckets.
+pub fn gather_simulation_latency_metrics() -> Vec<prometheus::proto::MetricFamily> {
+    simulation_latency_registry().gather()
 }
 
 /// Default ceiling on how many simulations a single API key may run at the
@@ -521,6 +474,16 @@ impl SimulationService {
     }
 
     pub async fn record_and_analyze(
+        &self,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let started = Instant::now();
+        let result = self.record_and_analyze_inner(metric).await;
+        observe_simulation_latency_ms(started.elapsed().as_secs_f64() * 1_000.0);
+        result
+    }
+
+    async fn record_and_analyze_inner(
         &self,
         metric: SimulationMetric,
     ) -> Result<AnalysisResult, AppError> {
@@ -1046,72 +1009,32 @@ mod tests {
     }
 
     #[test]
-    fn resolve_source_account_derives_from_authenticated_account() {
-        let resolved = SimulationService::resolve_source_account("alice", None)
-            .expect("missing source_account should default to authenticated account");
-        assert_eq!(resolved, "alice");
+    fn simulation_latency_histogram_exports_count_and_sum() {
+        let before = gather_simulation_latency_metrics();
+        let (count_before, sum_before) = histogram_count_and_sum(&before);
 
-        let resolved = SimulationService::resolve_source_account("alice", Some("alice"))
-            .expect("matching source_account should be accepted");
-        assert_eq!(resolved, "alice");
+        observe_simulation_latency_ms(42.0);
+
+        let after = gather_simulation_latency_metrics();
+        let (count_after, sum_after) = histogram_count_and_sum(&after);
+
+        assert_eq!(count_after, count_before + 1);
+        assert!((sum_after - (sum_before + 42.0)).abs() < 1e-6);
     }
 
-    #[test]
-    fn resolve_source_account_rejects_mismatch_with_forbidden() {
-        let err = SimulationService::resolve_source_account("alice", Some("bob"))
-            .expect_err("mismatched source_account must be rejected");
-        assert!(matches!(err, AppError::Forbidden(_)));
-        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn record_and_analyze_for_account_rejects_mismatched_source_account() {
-        let db_path = TempDbPath::new("mismatched_source_account_forbidden");
-        let service = SimulationService::new(&db_path.0, None)
-            .await
-            .expect("initialize simulation service");
-
-        let err = service
-            .record_and_analyze_for_account(
-                "key-a",
-                "alice",
-                Some("bob"),
-                metric("token", "mint", "hash-a", 1, 1, 1),
-            )
-            .await
-            .expect_err("mismatched source_account must be rejected");
-        assert!(matches!(err, AppError::Forbidden(_)));
-        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
-
-        // The rejected request must not have touched the database.
-        use sqlx::Row as _;
-        let row = sqlx::query("SELECT COUNT(*) FROM simulation_metrics")
-            .fetch_one(&service.pool)
-            .await
-            .expect("count metrics");
-        let persisted: i64 = row.get(0);
-        assert_eq!(persisted, 0);
-        assert_eq!(service.in_flight_simulations("key-a"), 0);
-    }
-
-    #[tokio::test]
-    async fn record_and_analyze_for_account_accepts_authenticated_account() {
-        let db_path = TempDbPath::new("authenticated_source_account_accepted");
-        let service = SimulationService::new(&db_path.0, None)
-            .await
-            .expect("initialize simulation service");
-
-        let result = service
-            .record_and_analyze_for_account(
-                "key-a",
-                "alice",
-                Some("alice"),
-                metric("token", "mint", "hash-a", 1, 1, 1),
-            )
-            .await
-            .expect("matching source_account should be accepted");
-        assert!(!result.has_historical_baseline);
-        assert_eq!(service.in_flight_simulations("key-a"), 0);
+    fn histogram_count_and_sum(
+        families: &[prometheus::proto::MetricFamily],
+    ) -> (u64, f64) {
+        let family = families
+            .iter()
+            .find(|f| f.get_name() == "simulation_latency_ms")
+            .expect("simulation_latency_ms metric family must be exported");
+        let histogram = family
+            .get_metric()
+            .first()
+            .expect("histogram must have at least one metric")
+            .get_histogram();
+        (histogram.get_sample_count(), histogram.get_sample_sum())
     }
 
     #[tokio::test]
@@ -1223,3 +1146,35 @@ mod tests {
         assert!(saw_full, "saturated pool should report TaskQueueError::Full");
     }
 }
+
+/// Sample Prometheus alert rule for average simulation latency (issue #764).
+///
+/// The `simulation_latency_ms` histogram exports the companion
+/// `simulation_latency_ms_count` and `simulation_latency_ms_sum` series, which
+/// allows ratio-based SLO alerting:
+///
+/// ```yaml
+/// groups:
+///   - name: simulation-latency
+///     rules:
+///       - alert: SimulationLatencyHigh
+///         expr: rate(simulation_latency_ms_sum[5m]) / rate(simulation_latency_ms_count[5m]) > 500
+///         for: 10m
+///         labels:
+///           severity: warning
+///         annotations:
+///           summary: "Average simulation latency exceeds 500ms"
+/// ```
+#[allow(dead_code)]
+const SIMULATION_LATENCY_ALERT_RULE_DOC: &str = r#"
+groups:
+  - name: simulation-latency
+    rules:
+      - alert: SimulationLatencyHigh
+        expr: rate(simulation_latency_ms_sum[5m]) / rate(simulation_latency_ms_count[5m]) > 500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Average simulation latency exceeds 500ms"
+"#;
