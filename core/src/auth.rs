@@ -123,10 +123,25 @@ impl AuthState {
     }
 
     pub fn validate_token(&self, token: &str) -> Result<(), AppError> {
+        self.authenticate_token(token).map(|_| ())
+    }
+
+    /// Validates a raw JWT bearer token and returns the authenticated account
+    /// (the `sub` claim) on success.
+    ///
+    /// Returns `AppError::Unauthorized` for missing/malformed/expired tokens or
+    /// tokens lacking the required `simulate` scope, and `AppError::Internal`
+    /// when verification is paused for emergency maintenance.
+    pub fn authenticate_token(&self, token: &str) -> Result<String, AppError> {
         if self.is_verification_paused() {
             return Err(AppError::Internal(
                 "Authentication is temporarily paused for emergency maintenance".into(),
             ));
+        }
+
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
         }
 
         let validation = Validation::new(Algorithm::RS256);
@@ -139,7 +154,40 @@ impl AuthState {
             ));
         }
 
-        Ok(())
+        if token_data.claims.sub.is_empty() {
+            return Err(AppError::Unauthorized(
+                "Token is missing a subject claim".into(),
+            ));
+        }
+
+        Ok(token_data.claims.sub)
+    }
+
+    /// Extracts a bearer token from an arbitrary header/metadata value (e.g. an
+    /// HTTP `Authorization` header or a gRPC metadata value) and validates it,
+    /// returning the authenticated account (the JWT `sub` claim).
+    ///
+    /// The value must be of the form `Bearer <token>` (case-insensitive scheme).
+    pub fn authenticate_bearer_value(&self, header_value: &str) -> Result<String, AppError> {
+        let value = header_value.trim();
+        if value.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
+        }
+
+        let (scheme, token) = value
+            .split_once(' ')
+            .ok_or_else(|| AppError::Unauthorized("Expected Bearer token".into()))?;
+
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(AppError::Unauthorized("Expected Bearer token".into()));
+        }
+
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AppError::Unauthorized("Missing bearer token".into()));
+        }
+
+        self.authenticate_token(token)
     }
 
     /// Validates a token and additionally requires the `admin` scope.
@@ -558,11 +606,7 @@ pub async fn auth_middleware(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| AppError::Unauthorized("Missing Authorization header".into()))?;
 
-    let token = auth_header
-        .strip_prefix("Bearer ")
-        .ok_or_else(|| AppError::Unauthorized("Expected Bearer token".into()))?;
-
-    state.validate_token(token)?;
+    state.authenticate_bearer_value(auth_header)?;
 
     Ok(next.run(req).await)
 }
@@ -660,6 +704,40 @@ mod tests {
         let state = test_state();
         let err = state.validate_admin_token("not-a-token").unwrap_err();
         assert!(matches!(err, AppError::Unauthorized(_)));
+    }
+
+    #[test]
+    fn authenticate_bearer_value_returns_subject() {
+        let state = test_state();
+        let token = token_with_scopes(&state, vec!["simulate"]);
+        let sub = state
+            .authenticate_bearer_value(&format!("Bearer {token}"))
+            .expect("valid bearer token");
+        assert_eq!(
+            sub,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+        );
+    }
+
+    #[test]
+    fn authenticate_bearer_value_rejects_missing_and_malformed() {
+        let state = test_state();
+        assert!(matches!(
+            state.authenticate_bearer_value("").unwrap_err(),
+            AppError::Unauthorized(_)
+        ));
+        assert!(matches!(
+            state.authenticate_bearer_value("Basic abc").unwrap_err(),
+            AppError::Unauthorized(_)
+        ));
+        assert!(matches!(
+            state.authenticate_bearer_value("Bearer").unwrap_err(),
+            AppError::Unauthorized(_)
+        ));
+        assert!(matches!(
+            state.authenticate_bearer_value("Bearer not-a-token").unwrap_err(),
+            AppError::Unauthorized(_)
+        ));
     }
 
     #[test]
