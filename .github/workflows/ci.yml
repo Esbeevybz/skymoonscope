@@ -17,7 +17,6 @@ jobs:
     if: >-
       github.event_name == 'pull_request' &&
       (
-i
         github.head_ref == 'integrate-typepause' ||
         github.head_ref == 'unauthorized-admin' ||
         github.head_ref == 'admin-rotation' ||
@@ -30,7 +29,36 @@ i
       - run: echo "Skipping repo-wide Rust CI jobs for this branch."
 
   # --------------------------------------------------------------------------
-  # Job 0: Cargo Check (fast compile check for all targets)
+  # Job 0: MSRV Check (verify compatibility with Rust 1.75)
+  # --------------------------------------------------------------------------
+  msrv:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (
+        github.head_ref != 'integrate-typepause' &&
+        github.head_ref != 'unauthorized-admin' &&
+        github.head_ref != 'admin-rotation' &&
+        github.head_ref != 'generic-pause' &&
+        !contains(github.head_ref, 'staking-calculator') &&
+        !startsWith(github.head_ref, 'feature/')
+      )
+    name: MSRV Check (Rust 1.75)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.75
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.75
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+      - name: Ensure WASM target is installed
+        run: rustup target add wasm32-unknown-unknown
+      - name: Cargo Check with MSRV
+        run: cargo +1.75 check --locked --all-targets
+
+  # --------------------------------------------------------------------------
+  # Job 1: Cargo Check (fast compile check for all targets)
   # --------------------------------------------------------------------------
   check:
     if: >-
@@ -65,13 +93,12 @@ i
         run: cargo check --locked --all-targets
 
   # --------------------------------------------------------------------------
-  # Job 1: Formatter Check (Rust)
+  # Job 2: Formatter Check (Rust)
   # --------------------------------------------------------------------------
   fmt:
     if: >-
       github.event_name != 'pull_request' ||
       (
-i
         github.head_ref != 'integrate-typepause' &&
         github.head_ref != 'unauthorized-admin' &&
         !contains(github.head_ref, 'staking-calculator') &&
@@ -91,13 +118,12 @@ i
         run: cargo fmt --all -- --check
 
   # --------------------------------------------------------------------------
-  # Job 2: Clippy (Linting)
+  # Job 3: Clippy (Linting)
   # --------------------------------------------------------------------------
   clippy:
     if: >-
       github.event_name != 'pull_request' ||
       (
-i
         github.head_ref != 'integrate-typepause' &&
         github.head_ref != 'unauthorized-admin' &&
         github.head_ref != 'admin-rotation' &&
@@ -131,7 +157,7 @@ i
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   # --------------------------------------------------------------------------
-  # Job 3: Tests (Unit & Integration)
+  # Job 4: Tests (Unit & Integration)
   # --------------------------------------------------------------------------
   test:
     if: >-
@@ -168,14 +194,13 @@ i
         run: cargo test --locked
 
   # --------------------------------------------------------------------------
-  # Job 4: Frontend (Lint & Typecheck)
+  # Job 5: Frontend (Lint & Typecheck)
   # --------------------------------------------------------------------------
   frontend:
     name: Frontend Check
     if: >-
       github.event_name != 'pull_request' ||
       (
-i
         github.head_ref != 'integrate-typepause' &&
         github.head_ref != 'unauthorized-admin'
       )
@@ -199,14 +224,13 @@ i
         run: npm test
 
   # --------------------------------------------------------------------------
-  # Job 5: E.E. End-to-End Tests (Playwright)
+  # Job 6: E.E. End-to-End Tests (Playwright)
   # --------------------------------------------------------------------------
   e2e:
     name: E.E. Tests
     if: >-
       github.event_name != 'pull_request' ||
       (
-i
         github.head_ref != 'integrate-typepause' &&
         github.head_ref != 'unauthorized-admin'
       )
