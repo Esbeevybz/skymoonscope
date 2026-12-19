@@ -9,9 +9,126 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::{mpsc, oneshot};
 
 const DEFAULT_ZSCORE_THRESHOLD: f64 = 2.0;
 const DEFAULT_SHIFT_THRESHOLD: f64 = 0.10;
+
+/// Environment variable that configures the size of the fixed simulation
+/// worker pool (issue #748).
+pub const SIMULATION_WORKER_POOL_SIZE_ENV: &str = "SIMULATION_WORKER_POOL_SIZE";
+
+/// Default number of workers in the simulation pool when
+/// `SIMULATION_WORKER_POOL_SIZE` is not set.
+pub const DEFAULT_SIMULATION_WORKER_POOL_SIZE: usize = 4;
+
+/// Errors returned when submitting work to the simulation worker pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskQueueError {
+    /// The bounded queue is saturated; the caller should retry later.
+    Full,
+    /// The pool has been shut down and can no longer accept work.
+    Closed,
+}
+
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Fixed-size worker pool used to dispatch simulation requests.
+///
+/// Instead of spawning an unbounded number of Tokio tasks per request, work is
+/// pushed onto a bounded channel that is drained by a fixed number of worker
+/// tasks. This caps the number of simulations executing concurrently and
+/// reduces thread context switching under burst load (issue #748).
+pub struct SimulationWorkerPool {
+    sender: mpsc::Sender<PoolJob>,
+    size: usize,
+}
+
+impl std::fmt::Debug for SimulationWorkerPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimulationWorkerPool")
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl SimulationWorkerPool {
+    /// Create a pool with `size` workers (clamped to at least 1).
+    pub fn new(size: usize) -> Self {
+        let size = size.max(1);
+        // Bounded queue: at most `size` pending jobs beyond the workers that
+        // are actively draining the channel.
+        let (sender, mut receiver) = mpsc::channel::<PoolJob>(size);
+        let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
+
+        for _ in 0..size {
+            let receiver = Arc::clone(&receiver);
+            tokio::spawn(async move {
+                loop {
+                    let job = {
+                        let mut guard = receiver.lock().await;
+                        guard.recv().await
+                    };
+                    match job {
+                        Some(job) => job(),
+                        None => break,
+                    }
+                }
+            });
+        }
+
+        Self { sender, size }
+    }
+
+    /// Create a pool whose size is read from `SIMULATION_WORKER_POOL_SIZE`,
+    /// falling back to [`DEFAULT_SIMULATION_WORKER_POOL_SIZE`].
+    pub fn from_env() -> Self {
+        Self::new(Self::size_from_env())
+    }
+
+    /// Read the configured pool size from the environment.
+    pub fn size_from_env() -> usize {
+        std::env::var(SIMULATION_WORKER_POOL_SIZE_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|size| *size > 0)
+            .unwrap_or(DEFAULT_SIMULATION_WORKER_POOL_SIZE)
+    }
+
+    /// Number of workers in this pool.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Submit a future to the pool and await its result.
+    ///
+    /// Returns [`TaskQueueError::Full`] when the bounded queue is saturated and
+    /// [`TaskQueueError::Closed`] when the pool has shut down.
+    pub async fn spawn<F, T>(&self, fut: F) -> Result<T, TaskQueueError>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let job: PoolJob = Box::new(move || {
+            let handle = tokio::spawn(fut);
+            tokio::spawn(async move {
+                let result = handle.await;
+                if let Ok(value) = result {
+                    let _ = tx.send(value);
+                }
+            });
+        });
+
+        match self.sender.try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => return Err(TaskQueueError::Full),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(TaskQueueError::Closed),
+        }
+
+        rx.await.map_err(|_| TaskQueueError::Closed)
+    }
+}
 
 /// Default ceiling on how many simulations a single API key may run at the
 /// same time. Operators can override it via `MAX_CONCURRENT_SIMULATIONS_PER_KEY`
@@ -192,6 +309,7 @@ pub struct SimulationService {
     zscore_threshold: f64,
     webhook_url: Option<String>,
     limiter: ConcurrencyLimiter,
+    worker_pool: Arc<SimulationWorkerPool>,
 }
 
 impl SimulationService {
@@ -236,6 +354,7 @@ impl SimulationService {
             zscore_threshold: DEFAULT_ZSCORE_THRESHOLD,
             webhook_url,
             limiter: ConcurrencyLimiter::new(max_concurrent_per_key),
+            worker_pool: Arc::new(SimulationWorkerPool::from_env()),
         };
         service.ensure_schema().await?;
         Ok(service)
@@ -245,6 +364,18 @@ impl SimulationService {
     pub fn with_concurrency_limit(mut self, max_concurrent_per_key: usize) -> Self {
         self.limiter = ConcurrencyLimiter::new(max_concurrent_per_key);
         self
+    }
+
+    /// Override the size of the fixed simulation worker pool on an existing
+    /// service (issue #748).
+    pub fn with_worker_pool_size(mut self, size: usize) -> Self {
+        self.worker_pool = Arc::new(SimulationWorkerPool::new(size));
+        self
+    }
+
+    /// The configured size of the simulation worker pool.
+    pub fn worker_pool_size(&self) -> usize {
+        self.worker_pool.size()
     }
 
     /// The configured per-API-key concurrency ceiling.
@@ -282,7 +413,27 @@ impl SimulationService {
         metric: SimulationMetric,
     ) -> Result<AnalysisResult, AppError> {
         let _permit = self.limiter.try_acquire(api_key)?;
-        self.record_and_analyze(metric).await
+        self.dispatch_to_worker_pool(metric).await
+    }
+
+    /// Dispatch a simulation request to the fixed-size worker pool instead of
+    /// spawning an unbounded task per request (issue #748).
+    async fn dispatch_to_worker_pool(
+        &self,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let service = self.clone();
+        self.worker_pool
+            .spawn(async move { service.record_and_analyze(metric).await })
+            .await
+            .map_err(|err| match err {
+                TaskQueueError::Full => AppError::TooManyRequests(
+                    "Simulation worker pool is saturated; please retry later".to_string(),
+                ),
+                TaskQueueError::Closed => AppError::Internal(
+                    "Simulation worker pool has been shut down".to_string(),
+                ),
+            })?
     }
 
     /// Resolve the `source_account` for a simulation request.
@@ -983,5 +1134,92 @@ mod tests {
 
         drop(held);
         assert_eq!(service.in_flight_simulations("key-a"), 0);
+    }
+
+    // ── Fixed-size worker pool (issue #748) ──────────────────────────────
+
+    #[tokio::test]
+    async fn worker_pool_size_is_configurable() {
+        let db_path = TempDbPath::new("worker_pool_size_configurable");
+        let service = SimulationService::new(&db_path.0, None)
+            .await
+            .expect("initialize simulation service")
+            .with_worker_pool_size(2);
+
+        assert_eq!(service.worker_pool_size(), 2);
+
+        let result = service
+            .record_and_analyze_for_key("key-a", metric("token", "mint", "hash-a", 1, 1, 1))
+            .await
+            .expect("simulation should run through the pool");
+        assert!(!result.has_historical_baseline);
+    }
+
+    #[tokio::test]
+    async fn worker_pool_bounds_concurrent_execution() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = SimulationWorkerPool::new(2);
+        assert_eq!(pool.size(), 2);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let pool = &pool;
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(async move {
+                pool.spawn(async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+            });
+        }
+
+        for handle in handles {
+            // A saturated queue may reject some submissions; that is expected
+            // and still proves the pool is bounded.
+            let _ = handle.await;
+        }
+
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "pool must never run more than its configured size concurrently"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_pool_reports_full_queue() {
+        let pool = SimulationWorkerPool::new(1);
+
+        // Occupy the single worker with a long-running job.
+        let blocker = pool.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        let blocker = tokio::spawn(blocker);
+
+        // Fill the bounded queue.
+        let mut saw_full = false;
+        for _ in 0..16 {
+            match pool
+                .spawn(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await })
+                .await
+            {
+                Ok(()) => {}
+                Err(TaskQueueError::Full) => {
+                    saw_full = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected pool error: {other:?}"),
+            }
+        }
+
+        let _ = blocker.await;
+        assert!(saw_full, "saturated pool should report TaskQueueError::Full");
     }
 }

@@ -149,6 +149,16 @@ fn default_disk_cache_path() -> String {
     String::new()
 }
 
+/// Compress L2 disk cache entries with zstd before writing (issue #747).
+fn default_disk_cache_compress() -> bool {
+    true
+}
+
+/// Fixed-size worker pool used to dispatch simulation requests (issue #748).
+fn default_simulation_worker_pool_size() -> usize {
+    4
+}
+
 fn default_max_ledger_age() -> u32 {
     100
 }
@@ -347,6 +357,12 @@ pub struct AppConfig {
     #[serde(default = "default_simulation_mode")]
     pub simulation_mode: String,
 
+    /// Number of workers in the fixed-size simulation dispatch pool.
+    /// Requests are queued to this pool instead of spawning a task per request.
+    /// Env: `SIMULATION_WORKER_POOL_SIZE` · Default: `4`
+    #[serde(default = "default_simulation_worker_pool_size")]
+    pub simulation_worker_pool_size: usize,
+
     // --- Job queue ---
 
     /// Per-job timeout in seconds.
@@ -405,6 +421,12 @@ pub struct AppConfig {
     /// Env: `DISK_CACHE_PATH` · Default: `""`
     #[serde(default = "default_disk_cache_path")]
     pub disk_cache_path: String,
+
+    /// Compress L2 disk cache entries with zstd before writing and decompress on read.
+    /// Set to `false` to store entries uncompressed.
+    /// Env: `DISK_CACHE_COMPRESS` · Default: `true`
+    #[serde(default = "default_disk_cache_compress")]
+    pub disk_cache_compress: bool,
 
     /// Maximum ledger age (in ledgers) before an L2 cache entry is treated as stale.
     /// Env: `MAX_LEDGER_AGE` · Default: `100`
@@ -631,6 +653,10 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
         .set_default("health_check_interval_secs", default_health_check_interval_secs())?
         .set_default("gossip_interval_secs", default_gossip_interval_secs())?
         .set_default("simulation_timeout_secs", default_simulation_timeout_secs())?
+        .set_default(
+            "simulation_worker_pool_size",
+            default_simulation_worker_pool_size(),
+        )?
         .set_default("max_total_retry_duration_secs", default_max_total_retry_duration_secs())?
         .set_default("job_timeout_secs", default_job_timeout_secs())?
         .set_default("max_concurrent_jobs", default_max_concurrent_jobs())?
@@ -650,6 +676,7 @@ pub fn load_config() -> Result<AppConfig, ConfigLoadError> {
             default_emergency_verification_paused(),
         )?
         .set_default("disk_cache_path", default_disk_cache_path())?
+        .set_default("disk_cache_compress", default_disk_cache_compress())?
         .set_default("max_ledger_age", default_max_ledger_age())?
         .set_default("ledger_cache_ttl_secs", default_ledger_cache_ttl_secs())?
         .set_default("event_bus_capacity", default_event_bus_capacity())?
@@ -849,6 +876,32 @@ mod tests {
     }
 
     #[test]
+    fn disk_cache_compress_defaults_to_true_and_can_be_disabled() {
+        let _guard = EnvGuard(vec!["DISK_CACHE_COMPRESS".into()]);
+        env::remove_var("DISK_CACHE_COMPRESS");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert!(cfg.disk_cache_compress);
+
+        env::set_var("DISK_CACHE_COMPRESS", "false");
+        let cfg = load_config().expect("load_config should succeed");
+        assert!(!cfg.disk_cache_compress);
+    }
+
+    #[test]
+    fn simulation_worker_pool_size_defaults_and_can_be_overridden() {
+        let _guard = EnvGuard(vec!["SIMULATION_WORKER_POOL_SIZE".into()]);
+        env::remove_var("SIMULATION_WORKER_POOL_SIZE");
+
+        let cfg = load_config().expect("load_config should succeed with defaults");
+        assert_eq!(cfg.simulation_worker_pool_size, 4);
+
+        env::set_var("SIMULATION_WORKER_POOL_SIZE", "12");
+        let cfg = load_config().expect("load_config should succeed");
+        assert_eq!(cfg.simulation_worker_pool_size, 12);
+    }
+
+    #[test]
     fn alarm_dedup_window_defaults_to_sixty_seconds() {
         let _guard = EnvGuard(vec!["ALARM_DEDUP_WINDOW_SECS".into()]);
         env::remove_var("ALARM_DEDUP_WINDOW_SECS");
@@ -907,4 +960,188 @@ mod tests {
         env::set_var("APP_ENV", "development");
 
         let cfg = load_config().expect("load_config should succeed");
-        assert_eq!(cfg.clamped_event_bus_capacity(),
+        assert_eq!(cfg.clamped_event_bus_capacity(), 16);
+    }
+
+    #[test]
+    fn event_bus_capacity_is_clamped_to_upper_bound() {
+        let _guard = EnvGuard(vec!["EVENT_BUS_CAPACITY".into(), "APP_ENV".into()]);
+        env::set_var("EVENT_BUS_CAPACITY", "999999"); // above maximum
+        env::set_var("APP_ENV", "development");
+
+        let cfg = load_config().expect("load_config should succeed");
+        assert_eq!(cfg.clamped_event_bus_capacity(), 65536);
+    }
+
+    #[test]
+    fn event_bus_capacity_within_range_is_unchanged() {
+        let _guard = EnvGuard(vec!["EVENT_BUS_CAPACITY".into(), "APP_ENV".into()]);
+        env::set_var("EVENT_BUS_CAPACITY", "512");
+        env::set_var("APP_ENV", "development");
+
+        let cfg = load_config().expect("load_config should succeed");
+        assert_eq!(cfg.clamped_event_bus_capacity(), 512);
+    }
+
+    // ------------------------------------------------------------------
+    // Production validation
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn production_validation_passes_with_correct_values() {
+        let cfg = AppConfig {
+            app_env: "production".to_string(),
+            database_url: "postgres://user:pass@db.example.com/Sky Moon Scope".to_string(),
+            network_passphrase: "Public Global Stellar Network ; September 2015".to_string(),
+            soroban_rpc_url: "https://rpc.mainnet.example.com".to_string(),
+            cors_allowed_origins: "https://app.example.com".to_string(),
+            jwt_private_key: Some("-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----".to_string()),
+            // Remaining fields use defaults
+            server_port: 65535,
+            rust_log: "info".to_string(),
+            log_format_json: false,
+            redis_url: "redis://127.0.0.1:6379".to_string(),
+            rpc_providers: String::new(),
+            allowed_origins: String::new(),
+            inbound_webhook_secret: String::new(),
+            webhook_timestamp_tolerance_secs: 300,
+            registry_instance_id: String::new(),
+            registry_public_url: String::new(),
+            registry_seed_peers: String::new(),
+            circuit_breaker_threshold: 3,
+            circuit_breaker_cooldown_secs: 300,
+            health_check_interval_secs: 30,
+            gossip_interval_secs: 30,
+            simulation_timeout_secs: 30,
+            max_total_retry_duration_secs: 300,
+            simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
+            job_timeout_secs: 300,
+            max_concurrent_jobs: 10,
+            event_worker_threads: 4,
+            fee_collection_interval_secs: 5,
+            fee_retention_days: 30,
+            fee_analysis_enabled: true,
+            emergency_verification_paused: false,
+            disk_cache_path: String::new(),
+            disk_cache_compress: true,
+            max_ledger_age: 100,
+            ledger_cache_ttl_secs: 300,
+            max_concurrent_simulations_per_key: 8,
+            event_bus_capacity: 256,
+        };
+
+        assert!(cfg.validate_production().is_ok());
+    }
+
+    #[test]
+    fn production_validation_reports_all_missing_fields() {
+        // Deliberately misconfigured: all required production fields are wrong.
+        let cfg = AppConfig {
+            app_env: "production".to_string(),
+            database_url: "sqlite://Sky Moon Scope.db".to_string(),      // ← bad: SQLite
+            network_passphrase: "Test SDF Network ; September 2015".to_string(), // ← bad: testnet
+            soroban_rpc_url: "https://soroban-testnet.stellar.org".to_string(),  // ← bad: testnet
+            cors_allowed_origins: String::new(), // ← bad: allow-all
+            allowed_origins: String::new(),
+            jwt_private_key: None,               // ← bad: no key
+            server_port: 0,
+            rust_log: "info".to_string(),
+            log_format_json: false,
+            redis_url: "redis://127.0.0.1:6379".to_string(),
+            rpc_providers: String::new(),
+            inbound_webhook_secret: String::new(),
+            webhook_timestamp_tolerance_secs: 300,
+            registry_instance_id: String::new(),
+            registry_public_url: String::new(),
+            registry_seed_peers: String::new(),
+            circuit_breaker_threshold: 3,
+            circuit_breaker_cooldown_secs: 300,
+            health_check_interval_secs: 30,
+            gossip_interval_secs: 30,
+            simulation_timeout_secs: 30,
+            max_total_retry_duration_secs: 300,
+            simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
+            job_timeout_secs: 300,
+            max_concurrent_jobs: 10,
+            event_worker_threads: 4,
+            fee_collection_interval_secs: 5,
+            fee_retention_days: 30,
+            fee_analysis_enabled: true,
+            emergency_verification_paused: false,
+            disk_cache_path: String::new(),
+            disk_cache_compress: true,
+            max_ledger_age: 100,
+            ledger_cache_ttl_secs: 300,
+            max_concurrent_simulations_per_key: 8,
+            event_bus_capacity: 256,
+        };
+
+        let result = cfg.validate_production();
+        assert!(result.is_err(), "expected validation to fail");
+
+        if let Err(ConfigLoadError::Validation(errors)) = result {
+            // All misconfigured fields must be reported in one shot.
+            assert_eq!(
+                errors.len(),
+                6,
+                "expected 6 validation errors, got {}: {errors:#?}",
+                errors.len()
+            );
+            assert!(errors.iter().any(|error| error.contains("SERVER_PORT")));
+        } else {
+            panic!("expected ConfigLoadError::Validation variant");
+        }
+    }
+
+    #[test]
+    fn validation_is_skipped_in_development() {
+        // Even with bad "production-only" values, dev mode skips the gate.
+        let cfg = AppConfig {
+            app_env: "development".to_string(),
+            database_url: "sqlite://Sky Moon Scope.db".to_string(),
+            network_passphrase: "Test SDF Network ; September 2015".to_string(),
+            soroban_rpc_url: "https://soroban-testnet.stellar.org".to_string(),
+            cors_allowed_origins: String::new(),
+            allowed_origins: String::new(),
+            jwt_private_key: None,
+            server_port: 0,
+            rust_log: "info".to_string(),
+            log_format_json: false,
+            redis_url: "redis://127.0.0.1:6379".to_string(),
+            rpc_providers: String::new(),
+            inbound_webhook_secret: String::new(),
+            webhook_timestamp_tolerance_secs: 300,
+            registry_instance_id: String::new(),
+            registry_public_url: String::new(),
+            registry_seed_peers: String::new(),
+            circuit_breaker_threshold: 3,
+            circuit_breaker_cooldown_secs: 300,
+            health_check_interval_secs: 30,
+            gossip_interval_secs: 30,
+            simulation_timeout_secs: 30,
+            max_total_retry_duration_secs: 300,
+            simulation_mode: "failover".to_string(),
+            simulation_worker_pool_size: 4,
+            job_timeout_secs: 300,
+            max_concurrent_jobs: 10,
+            event_worker_threads: 4,
+            fee_collection_interval_secs: 5,
+            fee_retention_days: 30,
+            fee_analysis_enabled: true,
+            emergency_verification_paused: false,
+            disk_cache_path: String::new(),
+            disk_cache_compress: true,
+            max_ledger_age: 100,
+            ledger_cache_ttl_secs: 300,
+            max_concurrent_simulations_per_key: 8,
+            event_bus_capacity: 256,
+        };
+
+        assert!(
+            cfg.validate_production().is_ok(),
+            "validation should be a no-op in development mode"
+        );
+    }
+}
