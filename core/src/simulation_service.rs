@@ -8,10 +8,81 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 const DEFAULT_ZSCORE_THRESHOLD: f64 = 2.0;
 const DEFAULT_SHIFT_THRESHOLD: f64 = 0.10;
+
+/// Buckets (in milliseconds) used by the `simulation_latency_ms` histogram.
+const SIMULATION_LATENCY_BUCKETS_MS: &[f64] = &[
+    1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0,
+];
+
+/// Process-wide Prometheus registry holding the simulation latency histogram.
+///
+/// The histogram is registered once per process so that every
+/// [`SimulationService`] instance (and every test) observes into the same
+/// series. Registering a `prometheus::Histogram` with a registry automatically
+/// exposes the companion `simulation_latency_ms_count` and
+/// `simulation_latency_ms_sum` series alongside the buckets (issue #764).
+fn simulation_latency_registry() -> &'static prometheus::Registry {
+    static REGISTRY: OnceLock<prometheus::Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let registry = prometheus::Registry::new();
+        let histogram = prometheus::Histogram::with_opts(
+            prometheus::HistogramOpts::new(
+                "simulation_latency_ms",
+                "Latency of simulation runs in milliseconds",
+            )
+            .buckets(SIMULATION_LATENCY_BUCKETS_MS.to_vec()),
+        )
+        .expect("simulation_latency_ms histogram options must be valid");
+        registry
+            .register(Box::new(histogram))
+            .expect("simulation_latency_ms histogram must register exactly once");
+        registry
+    })
+}
+
+/// The shared `simulation_latency_ms` histogram.
+fn simulation_latency_histogram() -> &'static prometheus::Histogram {
+    static HISTOGRAM: OnceLock<prometheus::Histogram> = OnceLock::new();
+    HISTOGRAM.get_or_init(|| {
+        simulation_latency_registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.get_name() == "simulation_latency_ms")
+            .and_then(|family| family.get_metric().first().map(|m| m.get_histogram().clone()))
+            .map(|proto| prometheus::Histogram::from(proto))
+            .unwrap_or_else(|| {
+                prometheus::Histogram::with_opts(
+                    prometheus::HistogramOpts::new(
+                        "simulation_latency_ms",
+                        "Latency of simulation runs in milliseconds",
+                    )
+                    .buckets(SIMULATION_LATENCY_BUCKETS_MS.to_vec()),
+                )
+                .expect("simulation_latency_ms histogram options must be valid")
+            })
+    })
+}
+
+/// Record a simulation latency observation (in milliseconds) into the
+/// `simulation_latency_ms` histogram, which also updates the exported
+/// `simulation_latency_ms_count` and `simulation_latency_ms_sum` series.
+pub fn observe_simulation_latency_ms(latency_ms: f64) {
+    simulation_latency_histogram().observe(latency_ms);
+}
+
+/// Gather the Prometheus metric families for the simulation latency histogram.
+///
+/// Exposed so callers (and tests) can assert that `simulation_latency_ms_count`
+/// and `simulation_latency_ms_sum` are exported alongside the buckets.
+pub fn gather_simulation_latency_metrics() -> Vec<prometheus::proto::MetricFamily> {
+    simulation_latency_registry().gather()
+}
+=======
 
 /// Default ceiling on how many simulations a single API key may run at the
 /// same time. Operators can override it via `MAX_CONCURRENT_SIMULATIONS_PER_KEY`
@@ -330,6 +401,16 @@ impl SimulationService {
     }
 
     pub async fn record_and_analyze(
+        &self,
+        metric: SimulationMetric,
+    ) -> Result<AnalysisResult, AppError> {
+        let started = Instant::now();
+        let result = self.record_and_analyze_inner(metric).await;
+        observe_simulation_latency_ms(started.elapsed().as_secs_f64() * 1_000.0);
+        result
+    }
+
+    async fn record_and_analyze_inner(
         &self,
         metric: SimulationMetric,
     ) -> Result<AnalysisResult, AppError> {
@@ -854,6 +935,35 @@ mod tests {
         assert_eq!(service.in_flight_simulations("key-a"), 0);
     }
 
+    #[test]
+    fn simulation_latency_histogram_exports_count_and_sum() {
+        let before = gather_simulation_latency_metrics();
+        let (count_before, sum_before) = histogram_count_and_sum(&before);
+
+        observe_simulation_latency_ms(42.0);
+
+        let after = gather_simulation_latency_metrics();
+        let (count_after, sum_after) = histogram_count_and_sum(&after);
+
+        assert_eq!(count_after, count_before + 1);
+        assert!((sum_after - (sum_before + 42.0)).abs() < 1e-6);
+    }
+
+    fn histogram_count_and_sum(
+        families: &[prometheus::proto::MetricFamily],
+    ) -> (u64, f64) {
+        let family = families
+            .iter()
+            .find(|f| f.get_name() == "simulation_latency_ms")
+            .expect("simulation_latency_ms metric family must be exported");
+        let histogram = family
+            .get_metric()
+            .first()
+            .expect("histogram must have at least one metric")
+            .get_histogram();
+        (histogram.get_sample_count(), histogram.get_sample_sum())
+    }
+
     #[tokio::test]
     async fn record_and_analyze_for_key_keeps_keys_independent() {
         let db_path = TempDbPath::new("per_key_independent_limits");
@@ -876,3 +986,35 @@ mod tests {
         assert_eq!(service.in_flight_simulations("key-a"), 0);
     }
 }
+
+/// Sample Prometheus alert rule for average simulation latency (issue #764).
+///
+/// The `simulation_latency_ms` histogram exports the companion
+/// `simulation_latency_ms_count` and `simulation_latency_ms_sum` series, which
+/// allows ratio-based SLO alerting:
+///
+/// ```yaml
+/// groups:
+///   - name: simulation-latency
+///     rules:
+///       - alert: SimulationLatencyHigh
+///         expr: rate(simulation_latency_ms_sum[5m]) / rate(simulation_latency_ms_count[5m]) > 500
+///         for: 10m
+///         labels:
+///           severity: warning
+///         annotations:
+///           summary: "Average simulation latency exceeds 500ms"
+/// ```
+#[allow(dead_code)]
+const SIMULATION_LATENCY_ALERT_RULE_DOC: &str = r#"
+groups:
+  - name: simulation-latency
+    rules:
+      - alert: SimulationLatencyHigh
+        expr: rate(simulation_latency_ms_sum[5m]) / rate(simulation_latency_ms_count[5m]) > 500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Average simulation latency exceeds 500ms"
+"#;

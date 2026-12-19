@@ -9,12 +9,38 @@
 //! Redlock algorithm builds on, sized down to the one `redis_url` this
 //! service already connects to for its job queue.
 
+use prometheus::{GaugeVec, Opts};
 use redis::{AsyncCommands, Client as RedisClient, ExistenceCheck, SetExpiry, SetOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
+
+/// Prometheus gauge tracking whether this instance currently holds the leader
+/// lock, labelled by service (Issue #767).
+fn leader_lock_held_gauge() -> &'static GaugeVec {
+    static GAUGE: OnceLock<GaugeVec> = OnceLock::new();
+    GAUGE.get_or_init(|| {
+        let gauge = prometheus::register_gauge_vec!(
+            Opts::new(
+                "leader_lock_held",
+                "Whether this instance currently holds the leader lock (1 = held, 0 = not held)"
+            ),
+            &["service"]
+        )
+        .expect("leader_lock_held gauge registration failed");
+        gauge
+    })
+}
+
+/// Set the `leader_lock_held{service}` gauge for the given service.
+fn set_leader_lock_held(service: &str, held: bool) {
+    leader_lock_held_gauge()
+        .with_label_values(&[service])
+        .set(if held { 1.0 } else { 0.0 });
+}
+=======
 
 /// Number of consecutive Redis connection failures after which a `Critical`
 /// `SysAlarm` is emitted (Issue #506).  A single transient blip is tolerated;
@@ -196,6 +222,31 @@ impl RedisLeaderLock {
             .expect("leader lock error mutex poisoned") = None;
     }
 
+    /// Mark the lease as held: update the gauge and emit a structured log
+    /// event (Issue #767).
+    fn mark_acquired(&self) {
+        set_leader_lock_held(&self.key, true);
+        tracing::info!(
+            event = "leader_lock_acquired",
+            service = %self.key,
+            timestamp = %chrono::Utc::now().to_rfc3339(),
+            "leader lock acquired"
+        );
+    }
+
+    /// Mark the lease as not held: update the gauge and emit a structured log
+    /// event (Issue #767).
+    fn mark_released(&self) {
+        set_leader_lock_held(&self.key, false);
+        tracing::info!(
+            event = "leader_lock_released",
+            service = %self.key,
+            timestamp = %chrono::Utc::now().to_rfc3339(),
+            "leader lock released"
+        );
+    }
+=======
+
     /// Override the proactive renewal interval (default: 40% of the TTL).
     ///
     /// The interval is clamped to `[1 ms, ttl]`.  A shorter interval renews more
@@ -281,7 +332,9 @@ impl RedisLeaderLock {
                 .next_renewal
                 .lock()
                 .expect("leader lock renewal mutex poisoned") = None;
+            self.mark_released();
         }
+=======
 
         let mut conn = match self.redis.get_multiplexed_async_connection().await {
             Ok(c) => {
@@ -290,8 +343,10 @@ impl RedisLeaderLock {
             }
             Err(e) => {
                 self.record_connection_failure(&e);
+                set_leader_lock_held(&self.key, false);
                 return false;
             }
+=======
         };
 
         // If we already hold the lease, extend it.
@@ -319,8 +374,10 @@ impl RedisLeaderLock {
 
         if renewed == 1 {
             self.update_lease_deadline();
+            self.mark_acquired();
             return true;
         }
+=======
 
         // Otherwise try to claim it fresh (fails if another instance holds it).
         let opts = SetOptions::default()
@@ -333,9 +390,13 @@ impl RedisLeaderLock {
             .unwrap_or(false);
         if acquired {
             self.update_lease_deadline();
+            self.mark_acquired();
+        } else {
+            set_leader_lock_held(&self.key, false);
         }
         acquired
     }
+=======
 
     fn update_lease_deadline(&self) {
         let now = Instant::now();
@@ -379,8 +440,10 @@ impl RedisLeaderLock {
             .next_renewal
             .lock()
             .expect("leader lock renewal mutex poisoned") = None;
+        self.mark_released();
     }
 }
+=======
 
 #[cfg(test)]
 mod tests {
@@ -452,4 +515,31 @@ mod tests {
         .with_connection_failure_alarm_threshold(0);
         assert_eq!(lock.connection_failure_alarm_threshold, 1);
     }
+
+    #[test]
+    fn gauge_transitions_between_held_and_released() {
+        let service = "leader_lock_gauge_test_service";
+        let lock = RedisLeaderLock::new(
+            RedisClient::open("redis://127.0.0.1/").expect("valid Redis URL"),
+            service,
+            Duration::from_secs(1),
+        );
+
+        lock.mark_acquired();
+        assert_eq!(
+            leader_lock_held_gauge()
+                .with_label_values(&[service])
+                .get(),
+            1.0
+        );
+
+        lock.mark_released();
+        assert_eq!(
+            leader_lock_held_gauge()
+                .with_label_values(&[service])
+                .get(),
+            0.0
+        );
+    }
 }
+=======

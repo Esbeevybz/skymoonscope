@@ -18,6 +18,28 @@ use axum::{
 use std::error::Error as StdError;
 use tracing::error;
 
+/// Prometheus counter tracking HTTP error responses by status code and path.
+///
+/// Used for SLO alerting on elevated error rates, e.g.:
+/// `sum(rate(http_errors_total[5m])) by (status_code) > 0.05`
+pub static HTTP_ERRORS_TOTAL: once_cell::sync::Lazy<prometheus::CounterVec> =
+    once_cell::sync::Lazy::new(|| {
+        let counter = prometheus::register_counter_vec!(
+            "http_errors_total",
+            "Total number of HTTP error responses by status code and path",
+            &["status_code", "path"]
+        )
+        .expect("failed to register http_errors_total counter");
+        counter
+    });
+
+/// Increment the `http_errors_total` counter for the given status code and path.
+pub fn record_http_error(status_code: u16, path: &str) {
+    HTTP_ERRORS_TOTAL
+        .with_label_values(&[&status_code.to_string(), path])
+        .inc();
+}
+
 /// Middleware that sanitizes error responses for HTTP 5xx errors and catches panics.
 ///
 /// For client errors (4xx), the original error message is preserved since it
@@ -36,6 +58,10 @@ pub async fn error_sanitization_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // Capture the request path before moving `req` into the spawned task so
+    // error metrics can be labelled by path.
+    let path = req.uri().path().to_string();
+
     // Wrap the handler in a tokio task to catch panics. If the handler panics,
     // the task will be aborted and we can detect that below.
     let task = tokio::spawn(async { next.run(req).await });
@@ -71,6 +97,11 @@ pub async fn error_sanitization_middleware(
                 .into_response()
         }
     };
+
+    // Record error metrics for both client (4xx) and server (5xx) errors.
+    if response.status().is_client_error() || response.status().is_server_error() {
+        record_http_error(response.status().as_u16(), &path);
+    }
 
     // Only intercept 5xx responses
     if !response.status().is_server_error() {
@@ -214,5 +245,39 @@ mod tests {
         // Verify that unknown panic types are handled gracefully
         log_panic_unknown();
         // If this test completes without error, logging succeeded
+    }
+
+    #[tokio::test]
+    async fn test_http_errors_total_increments_for_500() {
+        use axum::body::Body;
+        use axum::http::Request as HttpRequest;
+        use axum::middleware;
+        use axum::routing::get;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        async fn failing_handler() -> StatusCode {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+
+        let app = Router::new()
+            .route("/boom", get(failing_handler))
+            .layer(middleware::from_fn(error_sanitization_middleware));
+
+        let before = HTTP_ERRORS_TOTAL
+            .with_label_values(&["500", "/boom"])
+            .get();
+
+        let req = HttpRequest::builder()
+            .uri("/boom")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let after = HTTP_ERRORS_TOTAL
+            .with_label_values(&["500", "/boom"])
+            .get();
+        assert_eq!(after, before + 1.0);
     }
 }
