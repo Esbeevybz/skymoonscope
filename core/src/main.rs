@@ -2101,9 +2101,13 @@ async fn fee_analytics(
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        analyze, analyze_wasm, optimize_limits, compare_handler,
+        analyze, analyze_wasm, analyze_wasm_profile, analyze_wasm_branches,
+        optimize_limits, compare_handler, analyze_gas_golfing,
         auth::challenge_handler, auth::verify_handler, auth::jwks_handler,
-        fee_recommend, fee_history, fee_analytics, batch_contract_state
+        fee_recommend, fee_history, fee_analytics, batch_contract_state,
+        health_check, healthz, readyz,
+        registry_providers, registry_peers, registry_gossip,
+        leader_health, incoming_webhook
     ),
     components(schemas(
         AnalyzeRequest, AnalyzeWasmRequest, AnalyzeWasmBranchesRequest,
@@ -2125,21 +2129,57 @@ async fn fee_analytics(
         crate::fee_analytics::MarketConditions,
         crate::fee_analytics::ModelBreakdown,
         crate::fee_analytics::TrendDirection,
-        BatchStateItem, BatchStateRequest, ContractStateResult, BatchStateResponse
+        GasGolfingRequest, GasGolfingResponse,
+        crate::gas_golfing::GasGolfingReport,
+        ProfileRequest, ProfileResponse,
+        crate::profiling_webhooks::ProfilingWebhookConfig,
+        BatchStateItem, BatchStateRequest, ContractStateResult, BatchStateResponse,
+        crate::rpc_provider::ProviderHealthReport,
+        crate::rpc_provider::PeerHealthReport,
+        crate::rpc_provider::RegistrySnapshot
     )),
     tags(
         (name = "Analysis", description = "Soroban contract resource analysis endpoints"),
         (name = "Auth", description = "SEP-10 wallet authentication"),
         (name = "Fee Market", description = "Stellar/Soroban fee market analysis and prediction"),
-        (name = "Streaming", description = "WebSocket real-time simulation progress streaming")
+        (name = "Streaming", description = "WebSocket real-time simulation progress streaming"),
+        (name = "Contracts", description = "Contract state snapshot endpoints"),
+        (name = "Health", description = "Liveness, readiness and leader-lock health probes"),
+        (name = "Registry", description = "RPC provider registry gossip and health endpoints"),
+        (name = "Webhooks", description = "Inbound webhook ingestion")
+    ),
+    servers(
+        (url = "/", description = "Current deployment")
     ),
     info(
         title = "Sky Moon Scope API",
         version = "0.1.0",
-        description = "API for analyzing Soroban smart contract resource consumption and fee market predictions"
+        description = "API for analyzing Soroban smart contract resource consumption and fee market predictions. \
+                       The machine-readable OpenAPI 3.1 document is served at `/openapi.json`."
     )
 )]
 struct ApiDoc;
+
+/// `GET /openapi.json` — serves the generated OpenAPI 3.1 document.
+async fn openapi_json() -> impl IntoResponse {
+    let spec = ApiDoc::openapi();
+    match spec.to_json() {
+        Ok(json) => (
+            StatusCode::OK,
+            [(HeaderName::from_static("content-type"), HeaderValue::from_static("application/json"))],
+            json,
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to serialize OpenAPI document");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "failed to serialize OpenAPI document" })),
+            )
+                .into_response()
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, ToSchema)]
 struct BatchStateItem {
@@ -2262,14 +2302,35 @@ async fn incoming_webhook(
     StatusCode::OK
 }
 
+#[utoipa::path(
+    get,
+    path = "/health",
+    responses((status = 200, description = "Service is healthy", body = String)),
+    tag = "Health"
+)]
 async fn health_check() -> &'static str {
     "OK"
 }
 
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    responses((status = 200, description = "Process is alive")),
+    tag = "Health"
+)]
 async fn healthz() -> StatusCode {
     StatusCode::OK
 }
 
+#[utoipa::path(
+    get,
+    path = "/readyz",
+    responses(
+        (status = 200, description = "All dependencies are ready"),
+        (status = 503, description = "At least one dependency is unavailable")
+    ),
+    tag = "Health"
+)]
 async fn readyz(State(state): State<Arc<AppState>>) -> StatusCode {
     let providers_healthy = !state.provider_registry.healthy_providers().await.is_empty();
     let db_healthy = state.fee_store.get_sample_count().await.is_ok();
@@ -2322,18 +2383,37 @@ async fn readyz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/registry/providers",
+    responses((status = 200, description = "Health reports for all configured RPC providers", body = Vec<crate::rpc_provider::ProviderHealthReport>)),
+    tag = "Registry"
+)]
 async fn registry_providers(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<crate::rpc_provider::ProviderHealthReport>> {
     Json(state.provider_registry.provider_reports().await)
 }
 
+#[utoipa::path(
+    get,
+    path = "/registry/peers",
+    responses((status = 200, description = "Health reports for all known registry peers", body = Vec<crate::rpc_provider::PeerHealthReport>)),
+    tag = "Registry"
+)]
 async fn registry_peers(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<crate::rpc_provider::PeerHealthReport>> {
     Json(state.provider_registry.peer_reports().await)
 }
 
+#[utoipa::path(
+    post,
+    path = "/registry/gossip",
+    request_body = RegistrySnapshot,
+    responses((status = 200, description = "Merged registry snapshot", body = RegistrySnapshot)),
+    tag = "Registry"
+)]
 async fn registry_gossip(
     State(state): State<Arc<AppState>>,
     Json(snapshot): Json<RegistrySnapshot>,
@@ -2341,6 +2421,55 @@ async fn registry_gossip(
     state.provider_registry.merge_snapshot(snapshot).await;
     Json(state.provider_registry.registry_snapshot().await)
 }
+>>>> REPLACE
+
+<<<<<<< SEARCH
+async fn incoming_webhook(
+    ValidatedWebhook(body): ValidatedWebhook,
+) -> impl IntoResponse {
+    tracing::info!("Received authenticated inbound webhook of length {}", body.len());
+    StatusCode::OK
+}
+=======
+#[utoipa::path(
+    post,
+    path = "/api/v1/webhooks/incoming",
+    request_body(content = String, description = "Raw webhook payload; must carry a valid HMAC signature header"),
+    responses(
+        (status = 200, description = "Webhook accepted"),
+        (status = 401, description = "Missing or invalid HMAC signature")
+    ),
+    tag = "Webhooks"
+)]
+async fn incoming_webhook(
+    ValidatedWebhook(body): ValidatedWebhook,
+) -> impl IntoResponse {
+    tracing::info!("Received authenticated inbound webhook of length {}", body.len());
+    StatusCode::OK
+}
+>>>> REPLACE
+
+<<<<<<< SEARCH
+/// `/health/leader` — reports leader-lock status including degraded state and
+/// the last Redis error (issue #506).
+async fn leader_health(
+    Extension(state): Extension<LeaderLockHealthState>,
+) -> impl IntoResponse {
+=======
+/// `/health/leader` — reports leader-lock status including degraded state and
+/// the last Redis error (issue #506).
+#[utoipa::path(
+    get,
+    path = "/health/leader",
+    responses(
+        (status = 200, description = "Leader-lock status (ok or disabled)"),
+        (status = 503, description = "Leader lock is degraded")
+    ),
+    tag = "Health"
+)]
+async fn leader_health(
+    Extension(state): Extension<LeaderLockHealthState>,
+) -> impl IntoResponse {
 
 #[tokio::main]
 async fn main() {
@@ -3732,6 +3861,31 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_openapi_json_route_serves_spec() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = Router::new().route("/openapi.json", get(openapi_json));
+        let req = Request::builder()
+            .method("GET")
+            .uri("/openapi.json")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(spec["openapi"].as_str().unwrap_or_default().split('.').next(), Some("3"));
+        assert!(spec["paths"].get("/analyze/wasm/profile").is_some());
+        assert!(spec["paths"].get("/fees/recommend").is_some());
+        assert!(spec["paths"].get("/api/v1/contracts/batch-state").is_some());
     }
 
     #[tokio::test]

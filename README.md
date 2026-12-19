@@ -16,6 +16,16 @@ Prerequisites
 Rust (stable, via rustup)
 Node.js (>= 18) and npm / pnpm / yarn
 Soroban CLI & tooling (recommended) for real-network interaction
+  - Minimum required Soroban CLI version: `>= 0.9.4` (older versions have breaking CLI flag changes and will fail with confusing errors)
+  - Verify your installed version before running any `soroban` commands:
+    ```bash
+    soroban --version
+    ```
+  - If the reported version is below `0.9.4`, upgrade with:
+    ```bash
+    cargo install --locked soroban-cli
+    ```
+    (or `cargo install --locked --force soroban-cli` to overwrite an existing install)
 Clone the Repository
 github.com/Esbeevybz/skymoonscope.git
 
