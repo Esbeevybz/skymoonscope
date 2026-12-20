@@ -21,6 +21,8 @@ import type {
 } from '../lib/schemaGraph';
 import type { ResourceReport } from '../lib/sorobantypes';
 
+const MAX_RENDERED_NODES = 100;
+
 interface SchemaVisualizerProps {
   report: ResourceReport | null | undefined;
   /** Render ledger/TTL storage keys alongside the call tree. */
@@ -94,6 +96,24 @@ export function SchemaVisualizer({
     () => buildSchemaGraph(report, { includeStorage }),
     [report, includeStorage],
   );
+  const truncatedNodes = nodes.length > MAX_RENDERED_NODES;
+  const renderedNodes = nodes.slice(0, MAX_RENDERED_NODES);
+  const renderedIds = new Set(renderedNodes.map((node) => node.id));
+  const renderedEdges = edges.filter(
+    (edge) => renderedIds.has(edge.source) && renderedIds.has(edge.target),
+  );
+
+  const exportFullGraph = () => {
+    const blob = new Blob([JSON.stringify({ nodes, edges, stats }, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'skymoonscope-schema-graph.json';
+    link.click();
+    URL.revokeObjectURL(url);
+  };
 
   const isEmpty = nodes.length === 0;
   const isNoReport = !report;
@@ -186,6 +206,14 @@ export function SchemaVisualizer({
             Re-entrant call detected
           </span>
         )}
+        {truncatedNodes && (
+          <span className="flex items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-300">
+            Graph truncated ({nodes.length - MAX_RENDERED_NODES} hidden)
+            <button type="button" onClick={exportFullGraph} className="underline">
+              Export full graph
+            </button>
+          </span>
+        )}
       </div>
 
       <div
@@ -194,8 +222,8 @@ export function SchemaVisualizer({
         data-testid="schema-visualizer-canvas"
       >
         <ReactFlow
-          nodes={nodes as unknown as Node[]}
-          edges={edges as unknown as Edge[]}
+          nodes={renderedNodes as unknown as Node[]}
+          edges={renderedEdges as unknown as Edge[]}
           nodeTypes={nodeTypes}
           fitView
           minZoom={0.2}

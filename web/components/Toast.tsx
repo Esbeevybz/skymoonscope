@@ -7,9 +7,10 @@ export interface ToastProps {
   type?: 'error' | 'success' | 'info';
   onClose: () => void;
   duration?: number;
+  count?: number;
 }
 
-export function Toast({ message, type = 'error', onClose, duration = 6000 }: ToastProps) {
+export function Toast({ message, type = 'error', onClose, duration = 6000, count = 1 }: ToastProps) {
   useEffect(() => {
     if (duration > 0) {
       const timer = setTimeout(() => {
@@ -88,6 +89,23 @@ export function Toast({ message, type = 'error', onClose, duration = 6000 }: Toa
           >
             {type === 'error' ? 'Invocation Error' : type === 'success' ? 'Invocation Success' : 'Notice'}
           </span>
+          {count > 1 && (
+            <span
+              aria-label={`${count} repeated notifications`}
+              style={{
+                minWidth: '20px',
+                textAlign: 'center',
+                fontSize: '11px',
+                fontWeight: 700,
+                color: '#ffffff',
+                backgroundColor: theme.border,
+                borderRadius: '999px',
+                padding: '2px 6px',
+              }}
+            >
+              {count}
+            </span>
+          )}
         </div>
         <p
           style={{

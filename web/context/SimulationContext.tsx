@@ -55,7 +55,7 @@ interface SimulationContextValue {
   setWasmFile: (file: File | null) => void;
   wasmData: string | null;
   setWasmData: (data: string | null) => void;
-  toastNotification: { message: string; type: 'error' | 'success' } | null;
+  toastNotification: { message: string; type: 'error' | 'success'; count?: number } | null;
   setToastNotification: (toast: { message: string; type: 'error' | 'success' } | null) => void;
   uploadResetKey: number;
   mockTransactions: any[];
@@ -106,7 +106,23 @@ export function SimulationProvider({ children }: { children: React.ReactNode }) 
   const [loading, setLoading] = useState(false);
   const [wasmFile, setWasmFile] = useState<File | null>(null);
   const [wasmData, setWasmData] = useState<string | null>(null);
-  const [toastNotification, setToastNotification] = useState<{ message: string; type: 'error' | 'success' } | null>(null);
+  const [toastNotification, setToastNotificationState] = useState<{ message: string; type: 'error' | 'success'; count?: number; lastShown?: number } | null>(null);
+  const setToastNotification = useCallback((toast: { message: string; type: 'error' | 'success' } | null) => {
+    setToastNotificationState((current) => {
+      if (!toast) return null;
+      const now = Date.now();
+      if (
+        current &&
+        current.message === toast.message &&
+        current.type === toast.type &&
+        current.lastShown !== undefined &&
+        now - current.lastShown < 3000
+      ) {
+        return { ...toast, count: (current.count || 1) + 1, lastShown: now };
+      }
+      return { ...toast, count: 1, lastShown: now };
+    });
+  }, []);
   const [uploadResetKey, setUploadResetKey] = useState(0);
 
   const mockTransactions = useMemo(

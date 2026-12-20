@@ -32,22 +32,18 @@
 
 /* Fixed-width container that maintains consistent width */
 .consistentWidthContainer {
-  margin-left: auto;
-  margin-right: auto;
+  margin-inline: auto;
   width: 100%;
   max-width: 84rem; /* max-w-6xl = 64rem, we use larger for dashboard */
-  padding-left: 1rem; /* px-4 */
-  padding-right: 1rem;
+  padding-inline: 1rem; /* px-4 */
   box-sizing: border-box;
 
   @media (min-width: 640px) {
-    padding-left: 1.5rem; /* sm:px-6 */
-    padding-right: 1.5rem;
+    padding-inline: 1.5rem; /* sm:px-6 */
   }
 
   @media (min-width: 1024px) {
-    padding-left: 2rem; /* lg:px-8 */
-    padding-right: 2rem;
+    padding-inline: 2rem; /* lg:px-8 */
   }
 }
 
@@ -73,10 +69,8 @@
   top: 0;
   z-index: 50;
   width: 100vw; /* Full viewport width */
-  left: 50%;
-  right: 50%;
-  margin-left: -50vw;
-  margin-right: -50vw;
+  inset-inline-start: 50%;
+  margin-inline: -50vw;
   box-sizing: border-box;
 }
 
