@@ -1,6 +1,7 @@
 // core/src/engine/real_provider.rs
 use super::traits::{ProviderError, SimulationProvider, SimulationRpcResult};
 use crate::rpc_throttle::RpcThrottle;
+use crate::trace_propagation::with_traceparent;
 use async_trait::async_trait;
 use reqwest::Client;
 use std::time::Duration;
@@ -46,7 +47,7 @@ impl SimulationProvider for RealRpcProvider {
         self.throttle.wait("simulateTransaction").await;
         let response = tokio::time::timeout(
             self.timeout,
-            self.client.post(&self.rpc_url).json(&request).send(),
+            with_traceparent(self.client.post(&self.rpc_url).json(&request)).send(),
         )
         .await
         .map_err(|_| ProviderError::NodeTimeout)?
@@ -118,7 +119,7 @@ impl SimulationProvider for RealRpcProvider {
         self.throttle.wait("getLedgerEntries").await;
         let response = tokio::time::timeout(
             self.timeout,
-            self.client.post(&self.rpc_url).json(&request).send(),
+            with_traceparent(self.client.post(&self.rpc_url).json(&request)).send(),
         )
         .await
         .map_err(|_| ProviderError::NodeTimeout)?

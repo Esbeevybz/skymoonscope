@@ -88,6 +88,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing::Instrument;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -655,6 +656,10 @@ pub(crate) struct AppMetrics {
     job_queue_depth: prometheus::GaugeVec,
     /// Persisted dead-letter fee records still awaiting operator recovery.
     dead_letter_fee_records_unprocessed: IntGauge,
+    /// Alerts raised after fee-record writes exhaust their retry budget.
+    pub(crate) fee_collector_dead_letter_alerts_total: prometheus::IntCounter,
+    /// Fee records persisted after exhausting their retry budget.
+    pub(crate) fee_collector_dead_letter_records_total: prometheus::IntCounter,
 }
 
 impl AppMetrics {
@@ -748,6 +753,14 @@ impl AppMetrics {
             "dead_letter_fee_records_unprocessed",
             "Persisted dead-letter fee records awaiting operator recovery",
         )?;
+        let fee_collector_dead_letter_alerts_total = prometheus::IntCounter::new(
+            "fee_collector_dead_letter_alerts_total",
+            "Fee collector alerts raised after exhausted persistence retries",
+        )?;
+        let fee_collector_dead_letter_records_total = prometheus::IntCounter::new(
+            "fee_collector_dead_letter_records_total",
+            "Fee records dead-lettered after exhausting the persistence retry budget",
+        )?;
 
         registry.register(Box::new(simulation_latency_seconds.clone()))?;
         registry.register(Box::new(rpc_error_count_total.clone()))?;
@@ -761,6 +774,8 @@ impl AppMetrics {
         registry.register(Box::new(indexing_errors_total.clone()))?;
         registry.register(Box::new(job_queue_depth.clone()))?;
         registry.register(Box::new(dead_letter_fee_records_unprocessed.clone()))?;
+        registry.register(Box::new(fee_collector_dead_letter_alerts_total.clone()))?;
+        registry.register(Box::new(fee_collector_dead_letter_records_total.clone()))?;
 
         Ok(Self {
             registry,
@@ -776,6 +791,8 @@ impl AppMetrics {
             indexing_errors_total,
             job_queue_depth,
             dead_letter_fee_records_unprocessed,
+            fee_collector_dead_letter_alerts_total,
+            fee_collector_dead_letter_records_total,
         })
     }
 }
@@ -1216,18 +1233,15 @@ fn to_report(
     ),
     tag = "Analysis"
 )]
+#[tracing::instrument(
+    skip(state, cancellation, payload),
+    fields(contract_id = %payload.contract_id, function_name = %payload.function_name)
+)]
 async fn analyze(
     State(state): State<Arc<AppState>>,
+    Extension(cancellation): Extension<tokio_util::sync::CancellationToken>,
     Json(payload): Json<AnalyzeRequest>,
 ) -> Result<(HeaderMap, Json<ResourceReport>), AppError> {
-    // Create a tracing span with structured fields for this request
-    let span = tracing::info_span!(
-        "analyze",
-        contract_id = %payload.contract_id,
-        function_name = %payload.function_name,
-    );
-    let _enter = span.enter();
-
     tracing::info!("Received analyze request");
 
     let args = payload.args.clone().unwrap_or_default();
@@ -1252,13 +1266,14 @@ async fn analyze(
             // Wrap the simulation call with a timeout to prevent hanging
             let sim_result = tokio::time::timeout(
                 state.simulation_timeout,
-                state.engine.simulate_from_contract_id(
+                state.engine.simulate_from_contract_id_with_cancellation(
                     &payload.contract_id,
                     &payload.function_name,
                     args,
                     payload.ledger_overrides.clone(),
                     payload.protocol_version,
                     payload.enable_experimental,
+                    cancellation.clone(),
                 ),
             )
             .await
@@ -1594,9 +1609,14 @@ async fn metrics_auth_middleware(
 /// the active tracing span so all log lines within the request carry it, and
 /// echoes it back in the `x-request-id` response header.
 async fn request_id_middleware(
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: middleware::Next,
 ) -> axum::response::Response {
+    let incoming_traceparent = req
+        .headers()
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     let request_id = req
         .headers()
         .get("x-request-id")
@@ -1606,9 +1626,13 @@ async fn request_id_middleware(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let span = tracing::info_span!("request", request_id = %request_id);
-    let _guard = span.enter();
+    crate::trace_propagation::set_traceparent_parent(&span, incoming_traceparent.as_deref());
 
-    let mut response = next.run(req).await;
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    req.extensions_mut().insert(cancellation.clone());
+    let _cancel_on_drop = CancelSimulationOnRequestDrop(cancellation);
+
+    let mut response = next.run(req).instrument(span).await;
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(
             HeaderName::from_static("x-request-id"),
@@ -1616,6 +1640,14 @@ async fn request_id_middleware(
         );
     }
     response
+}
+
+struct CancelSimulationOnRequestDrop(tokio_util::sync::CancellationToken);
+
+impl Drop for CancelSimulationOnRequestDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 async fn metrics_handler(
@@ -2357,7 +2389,7 @@ async fn batch_contract_state(
     if let (Some(header), Some(value)) = (&provider.auth_header, &provider.auth_value) {
         rpc_request = rpc_request.header(header, value);
     }
-    let rpc_response: serde_json::Value = rpc_request
+    let rpc_response: serde_json::Value = crate::trace_propagation::with_traceparent(rpc_request)
         .send()
         .await
         .map_err(|error| AppError::Internal(format!("RPC request failed: {error}")))?

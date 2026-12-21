@@ -57,7 +57,8 @@ impl Default for FeeCollectorConfig {
 }
 
 /// Default number of attempts (including the first) for a fee-record write.
-pub const DEFAULT_MAX_WRITE_ATTEMPTS: usize = 3;
+pub const DEFAULT_MAX_WRITE_ATTEMPTS: usize = 5;
+pub const ENV_MAX_RETRIES: &str = "FEE_COLLECTOR_MAX_RETRIES";
 /// Default delay before the first retry.
 pub const DEFAULT_WRITE_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 /// Default upper bound for the exponential backoff between retries.
@@ -134,11 +135,12 @@ pub fn build_fee_webhook_payload(
 /// [`retry_with_backoff`] makes up to `max_attempts` attempts in total
 /// (the first try counts) and sleeps `initial_backoff`,
 /// `initial_backoff * backoff_multiplier`, … between attempts, capped at
-/// `max_backoff`. Records that still fail are pushed onto the bounded
-/// dead-letter buffer instead of disappearing.
+/// `max_backoff`. Records that still fail are written to the durable
+/// dead-letter table and retained in the bounded in-memory buffer.
 #[derive(Debug, Clone)]
 pub struct FeeWritePolicy {
-    /// Total attempts per write, including the initial one. Clamped to >= 1.
+    /// Total attempts per write, including the initial one. Defaults to five
+    /// and is configurable through `FEE_COLLECTOR_MAX_RETRIES`.
     pub max_attempts: usize,
     /// Delay before the second attempt.
     pub initial_backoff: Duration,
@@ -158,12 +160,43 @@ pub struct FeeWritePolicy {
 impl Default for FeeWritePolicy {
     fn default() -> Self {
         Self {
-            max_attempts: DEFAULT_MAX_WRITE_ATTEMPTS,
+            max_attempts: max_write_attempts_from_env(),
             initial_backoff: DEFAULT_WRITE_INITIAL_BACKOFF,
             backoff_multiplier: 2,
             max_backoff: DEFAULT_WRITE_MAX_BACKOFF,
             dead_letter_capacity: DEFAULT_DEAD_LETTER_CAPACITY,
             alarm_after_consecutive_failures: DEFAULT_ALARM_AFTER_CONSECUTIVE_FAILURES,
+        }
+    }
+}
+
+fn max_write_attempts_from_env() -> usize {
+    match std::env::var(ENV_MAX_RETRIES) {
+        Ok(value) => parse_max_write_attempts(Some(&value)),
+        Err(std::env::VarError::NotPresent) => return DEFAULT_MAX_WRITE_ATTEMPTS,
+        Err(error) => {
+            tracing::warn!(
+                variable = ENV_MAX_RETRIES,
+                error = %error,
+                default = DEFAULT_MAX_WRITE_ATTEMPTS,
+                "Unable to read fee collector retry count; using default"
+            );
+            DEFAULT_MAX_WRITE_ATTEMPTS
+        }
+    }
+}
+
+fn parse_max_write_attempts(value: Option<&str>) -> usize {
+    match value.and_then(|value| value.trim().parse::<usize>().ok()) {
+        Some(attempts) if attempts > 0 => attempts,
+        _ => {
+            tracing::warn!(
+                variable = ENV_MAX_RETRIES,
+                value = %value.unwrap_or_default(),
+                default = DEFAULT_MAX_WRITE_ATTEMPTS,
+                "Invalid fee collector retry count; using default"
+            );
+            DEFAULT_MAX_WRITE_ATTEMPTS
         }
     }
 }
@@ -180,10 +213,8 @@ impl FeeWritePolicy {
 
 /// A fee sample that could not be persisted after every retry attempt.
 ///
-/// Retained in the collector's in-memory dead-letter buffer so operators
-/// can inspect or drain it instead of losing the record silently. The
-/// buffer is process-local and bounded by
-/// [`FeeWritePolicy::dead_letter_capacity`].
+/// Written to the durable dead-letter table and retained in the collector's
+/// bounded process-local buffer for inspection.
 #[derive(Debug, Clone)]
 pub struct DeadLetterRecord {
     /// The fee sample that failed to persist.
@@ -341,8 +372,8 @@ impl FeeCollector {
     /// dead-lettering it when every attempt fails.
     ///
     /// On success the consecutive-failure counter is reset and `Ok(())`
-    /// is returned. On exhaustion the sample is copied into the bounded
-    /// dead-letter buffer, a `sys_alarms` alert is raised once the
+    /// is returned. On exhaustion the sample is written to the durable
+    /// dead-letter store and copied into the bounded buffer; a `sys_alarms` alert is raised once the
     /// consecutive-failure threshold is crossed, and the final store
     /// error is returned so callers keep logging / counting it — errors
     /// are never swallowed.
@@ -352,12 +383,9 @@ impl FeeCollector {
     ) -> Result<(), FeeCollectorError> {
         let store = Arc::clone(&self.store);
         let ledger = sample.ledger_sequence;
-        let mut attempt = 0usize;
 
         let outcome = retry_with_backoff(&self.write_policy, || {
             let store = Arc::clone(&store);
-            attempt += 1;
-            let attempt_no = attempt;
             async move {
                 store
                     .upsert_ledger_sample(sample)
@@ -393,14 +421,13 @@ impl FeeCollector {
         self.consecutive_store_failures.store(0, Ordering::Relaxed);
     }
 
-    /// Push a permanently-failed sample onto the bounded dead-letter
+    /// Persist a permanently-failed sample and retain it in the bounded dead-letter
     /// buffer and raise a `sys_alarms` alert when the consecutive-failure
     /// threshold is crossed.
     ///
-    /// Records that cannot stay in the bounded buffer — because it is full or
-    /// because its capacity is `0` — are written through to the durable
-    /// `dead_letter_fee_records` table (see [`FeeStore::insert_dead_letter_record`])
-    /// instead of being discarded, so no fee sample is lost permanently.
+    /// Every failed sample is written to the durable `dead_letter_fee_records`
+    /// table (see [`FeeStore::insert_dead_letter_record`]) as well as being
+    /// retained in memory when capacity permits.
     async fn enqueue_dead_letter(
         &self,
         sample: &LedgerFeeSample,
@@ -415,10 +442,14 @@ impl FeeCollector {
         };
 
         let capacity = self.write_policy.dead_letter_capacity;
+        self.metrics
+            .fee_collector_dead_letter_records_total
+            .inc();
         // Collect the records that must leave the bounded in-memory buffer so
         // they can be persisted durably. The lock is released before any await.
         let overflowed = if capacity == 0 {
-            vec![record]
+            self.dead_letters_dropped.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
         } else {
             let mut buffer = self
                 .dead_letters
@@ -431,9 +462,11 @@ impl FeeCollector {
                     None => break,
                 }
             }
-            buffer.push_back(record);
+            buffer.push_back(record.clone());
             overflowed
         };
+
+        self.persist_dead_letter(&record).await;
 
         for record in overflowed {
             self.dead_letters_dropped.fetch_add(1, Ordering::Relaxed);
@@ -452,9 +485,9 @@ impl FeeCollector {
         }
     }
 
-    /// Write an overflowed dead-letter record through to the durable store so it
-    /// can be replayed later. Best-effort: if the store is also unavailable the
-    /// failure is logged, since there is no other durable place to put it.
+    /// Write a dead-letter record through to the durable store so it can be
+    /// replayed later. Best-effort: if the store is also unavailable the
+    /// failure is logged explicitly.
     async fn persist_dead_letter(&self, record: &DeadLetterRecord) {
         match self
             .store
@@ -471,14 +504,14 @@ impl FeeCollector {
                 tracing::warn!(
                     ledger = record.sample.ledger_sequence,
                     dead_letter_id = id,
-                    "Dead-letter buffer full; persisted overflowed fee record for later replay"
+                    "Persisted exhausted fee record for later replay"
                 );
             }
             Err(e) => {
                 tracing::error!(
                     ledger = record.sample.ledger_sequence,
                     error = %e,
-                    "Failed to persist overflowed dead-letter fee record; record dropped"
+                    "Failed to persist dead-letter fee record"
                 );
             }
         }
@@ -492,6 +525,9 @@ impl FeeCollector {
     /// current dead-letter depth / capacity.
     async fn raise_fee_store_alarm(&self, consecutive: u64) {
         self.alarms_raised.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .fee_collector_dead_letter_alerts_total
+            .inc();
         let threshold = self.write_policy.alarm_after_consecutive_failures;
         tracing::warn!(
             consecutive_failures = consecutive,
@@ -763,7 +799,7 @@ impl FeeCollector {
             req = req.header(header.as_str(), value.as_str());
         }
 
-        let response = req
+        let response = crate::trace_propagation::with_traceparent(req)
             .send()
             .await
             .map_err(|e| FeeCollectorError::RpcRequestFailed(e.to_string()))?;
@@ -848,7 +884,7 @@ impl FeeCollector {
             req = req.header(header.as_str(), value.as_str());
         }
 
-        let response = req
+        let response = crate::trace_propagation::with_traceparent(req)
             .send()
             .await
             .map_err(|e| FeeCollectorError::RpcRequestFailed(e.to_string()))?;
@@ -902,7 +938,7 @@ impl FeeCollector {
             req = req.header(header.as_str(), value.as_str());
         }
 
-        let response = req
+        let response = crate::trace_propagation::with_traceparent(req)
             .send()
             .await
             .map_err(|e| FeeCollectorError::RpcRequestFailed(e.to_string()))?;
@@ -1317,6 +1353,21 @@ mod tests {
         assert_eq!(calls, policy.max_attempts);
     }
 
+    #[test]
+    fn fee_write_policy_defaults_to_five_total_attempts() {
+        assert_eq!(FeeWritePolicy::default().max_attempts, 5);
+    }
+
+    #[test]
+    fn fee_collector_retry_setting_is_parsed_and_zero_is_rejected() {
+        assert_eq!(parse_max_write_attempts(Some("7")), 7);
+        assert_eq!(
+            parse_max_write_attempts(Some("0")),
+            DEFAULT_MAX_WRITE_ATTEMPTS
+        );
+        assert_eq!(parse_max_write_attempts(None), DEFAULT_MAX_WRITE_ATTEMPTS);
+    }
+
     #[tokio::test]
     async fn exhausted_write_is_dead_lettered_and_not_swallowed() {
         let policy = FeeWritePolicy {
@@ -1336,6 +1387,13 @@ mod tests {
         assert_eq!(buffered[0].sample.ledger_sequence, 42);
         assert_eq!(buffered[0].attempts, policy.max_attempts);
         assert!(!buffered[0].last_error.is_empty());
+        assert_eq!(
+            collector
+                .metrics
+                .fee_collector_dead_letter_records_total
+                .get(),
+            1
+        );
         assert_eq!(collector.consecutive_store_failures(), 1);
         assert_eq!(collector.alarms_raised(), 0);
     }
@@ -1408,6 +1466,20 @@ mod tests {
 
         let _ = collector.persist_sample_with_retry(&sample(6)).await;
         assert_eq!(collector.alarms_raised(), 2);
+        assert_eq!(
+            collector
+                .metrics
+                .fee_collector_dead_letter_alerts_total
+                .get(),
+            2
+        );
+        assert_eq!(
+            collector
+                .metrics
+                .fee_collector_dead_letter_records_total
+                .get(),
+            6
+        );
     }
 
     #[tokio::test]
@@ -1475,15 +1547,39 @@ mod tests {
         assert_eq!(collector.dead_letter_snapshot()[0].sample.ledger_sequence, 2);
         assert_eq!(collector.dead_letters_dropped(), 1);
 
-        // ...but it is durably persisted for replay instead of being discarded.
+        // Both exhausted records are durably persisted for replay.
+        let persisted = store
+            .get_dead_letter_records(10)
+            .await
+            .expect("list persisted dead letters");
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].ledger_sequence, 1);
+        assert_eq!(persisted[1].ledger_sequence, 2);
+        assert_eq!(persisted[0].attempts, 1);
+        assert!(!persisted[0].last_error.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_exhausted_write_is_persisted_before_buffer_overflow() {
+        let policy = FeeWritePolicy {
+            max_attempts: 2,
+            dead_letter_capacity: 8,
+            alarm_after_consecutive_failures: 0,
+            ..fast_policy()
+        };
+        let store = dead_letter_only_store().await;
+        let collector = collector_with(Arc::clone(&store), policy);
+
+        let _ = collector.persist_sample_with_retry(&sample(11)).await;
+
         let persisted = store
             .get_dead_letter_records(10)
             .await
             .expect("list persisted dead letters");
         assert_eq!(persisted.len(), 1);
-        assert_eq!(persisted[0].ledger_sequence, 1);
-        assert_eq!(persisted[0].attempts, 1);
-        assert!(!persisted[0].last_error.is_empty());
+        assert_eq!(persisted[0].ledger_sequence, 11);
+        assert_eq!(persisted[0].attempts, 2);
+        assert_eq!(collector.dead_letter_len(), 1);
     }
 
     #[tokio::test]

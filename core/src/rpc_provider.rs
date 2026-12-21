@@ -717,12 +717,11 @@ impl ProviderRegistry {
 
         for peer in peer_states {
             let endpoint = format!("{}/registry/gossip", peer.base_url);
-            match self
-                .client
-                .post(&endpoint)
-                .json(&local_snapshot)
-                .send()
-                .await
+            match crate::trace_propagation::with_traceparent(
+                self.client.post(&endpoint).json(&local_snapshot),
+            )
+            .send()
+            .await
             {
                 Ok(response) if response.status().is_success() => {
                     match response.json::<RegistrySnapshot>().await {
@@ -768,7 +767,10 @@ impl ProviderRegistry {
             req = req.header(header.as_str(), value.as_str());
         }
 
-        let response = tokio::time::timeout(HEALTH_CHECK_TIMEOUT, req.send())
+        let response = tokio::time::timeout(
+            HEALTH_CHECK_TIMEOUT,
+            crate::trace_propagation::with_traceparent(req).send(),
+        )
             .await
             .map_err(|_| "timeout".to_string())?
             .map_err(|error| format!("request error: {error}"))?;
