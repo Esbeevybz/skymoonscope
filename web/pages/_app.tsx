@@ -10,6 +10,7 @@ import { GlobalSearchModal } from "../components/GlobalSearchModal";
 import { OfflineBanner } from "../components/OfflineBanner";
 import { Toast } from "../components/Toast";
 import { simulationQueueManager } from "../lib/requestQueue";
+import { useNetwork } from "../context/NetworkContext";
 
 function QueueRestoreNotice() {
   const [message, setMessage] = useState<string | null>(null);
@@ -46,7 +47,7 @@ export default function App({ Component, pageProps }: AppProps) {
         <ThemeProvider defaultTheme="dark">
           <NetworkProvider>
             <WalletProvider>
-              <OfflineBanner />
+              <OfflineBanner onReconnect={() => queryClient.invalidateQueries()} />
               <QueueRestoreNotice />
               <Component {...pageProps} />
               {/* Mounted app-wide so the search shortcut (Ctrl+K / Cmd+K) works on every page. */}
