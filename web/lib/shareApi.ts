@@ -29,7 +29,7 @@ export class ShareApi {
    */
   static async createShare(
     result: any,
-    ttlDays: number = 30,
+    ttlDays: number = 7,
     isPublic: boolean = true
   ): Promise<ShareResponse> {
     const response = await fetch(apiUrl('/api/shares'), {

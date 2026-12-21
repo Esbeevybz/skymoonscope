@@ -23,7 +23,7 @@ shared_results {
   result_data: JSON (full profiling result)
   metadata: JSON (contract name, function name, created_at, etc.)
   created_at: DateTime
-  expires_at: DateTime (default: +30 days)
+  expires_at: DateTime (default: +7 days)
   access_count: i32
   created_by: String (optional, for tracking)
 }
@@ -37,7 +37,7 @@ shared_results {
   ```json
   {
     "result": { /* InvocationResult object */ },
-    "ttl_days": 30,
+    "ttl_days": 7,
     "is_public": true
   }
   ```
@@ -69,7 +69,7 @@ shared_results {
 
 ### 5. Security Considerations
 - **Rate Limiting**: Max 10 shares per minute per IP
-- **Expiration**: Default 30 days, configurable up to 90 days
+- **Expiration**: Default 7 days, configurable up to 90 days
 - **Access Logging**: Track access_count for insights
 - **Public/Private**: Optional access control (future enhancement)
 - **Data Validation**: Sanitize input, validate result structure

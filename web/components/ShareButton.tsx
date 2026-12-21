@@ -19,7 +19,7 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [ttlDays, setTtlDays] = useState(30);
+  const [ttlDays, setTtlDays] = useState(7);
   const [error, setError] = useState<string | null>(null);
 
   const handleGenerateShareLink = async () => {

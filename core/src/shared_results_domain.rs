@@ -73,7 +73,7 @@ impl SharedResult {
 pub struct CreateShareRequest {
     /// The profiling result to share (JSON string or object)
     pub result: serde_json::Value,
-    /// Time-to-live in days (default: 30, max: 90)
+    /// Time-to-live in days (default: 7, max: 90)
     #[serde(default = "default_ttl_days")]
     pub ttl_days: i64,
     /// Whether this share is public (default: true)
@@ -82,7 +82,7 @@ pub struct CreateShareRequest {
 }
 
 fn default_ttl_days() -> i64 {
-    30
+    7
 }
 
 fn default_is_public() -> bool {
