@@ -1,5 +1,14 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, IntoVal, Symbol, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, Address, Env, IntoVal, Symbol, Vec,
+};
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    InvalidReservePrice = 1,
+}
 
 #[contracttype]
 pub enum DataKey {
@@ -38,11 +47,14 @@ impl DutchAuction {
         start_price: i128,
         end_price: i128,
         duration_ledgers: u32,
-    ) {
+    ) -> Result<(), Error> {
         if env.storage().instance().has(&DataKey::Seller) {
             panic!("Already initialized");
         }
 
+        if end_price == 0 {
+            return Err(Error::InvalidReservePrice);
+        }
         if start_price <= 0 || end_price < 0 {
             panic!("prices must be non-negative and start_price must be > 0");
         }
@@ -76,6 +88,7 @@ impl DutchAuction {
             .set(&DataKey::EndLedger, &end_ledger);
         env.storage().instance().set(&DataKey::Sold, &false);
         env.storage().instance().set(&DataKey::Expired, &false);
+        Ok(())
     }
 
     /// Computes the current Dutch auction price via linear decay between
