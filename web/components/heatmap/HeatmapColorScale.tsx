@@ -62,10 +62,10 @@ export const DEFAULT_BREAKPOINTS: ScaleBreakpoints = {
 };
 
 export function hotspotColors(share: number, bp: ScaleBreakpoints = DEFAULT_BREAKPOINTS): HotspotColors {
-  if (share >= bp.critical) return { bg: 'bg-rose-500/75',   border: 'border-rose-400',   text: 'text-rose-100',   barHex: '#f43f5e', badge: 'bg-rose-900/80 text-rose-300',   label: 'CRITICAL' };
-  if (share >= bp.high)     return { bg: 'bg-orange-500/65', border: 'border-orange-400', text: 'text-orange-100', barHex: '#f97316', badge: 'bg-orange-900/80 text-orange-300', label: 'HIGH'     };
-  if (share >= bp.medium)   return { bg: 'bg-amber-500/55',  border: 'border-amber-400',  text: 'text-amber-100',  barHex: '#eab308', badge: 'bg-amber-900/80 text-amber-300',   label: 'MEDIUM'   };
-  if (share >= bp.low)      return { bg: 'bg-cyan-700/45',   border: 'border-cyan-500',   text: 'text-cyan-100',   barHex: '#06b6d4', badge: 'bg-cyan-900/80 text-cyan-300',     label: 'LOW'      };
+  if (share >= bp.critical) return { bg: 'bg-orange-700/80', border: 'border-orange-300', text: 'text-orange-100', barHex: '#d55e00', badge: 'bg-orange-950 text-orange-200', label: 'CRITICAL' };
+  if (share >= bp.high)     return { bg: 'bg-amber-500/60',  border: 'border-amber-300',  text: 'text-amber-100',  barHex: '#e69f00', badge: 'bg-amber-950 text-amber-200',   label: 'HIGH'     };
+  if (share >= bp.medium)   return { bg: 'bg-sky-500/60',    border: 'border-sky-300',    text: 'text-sky-100',    barHex: '#56b4e9', badge: 'bg-sky-950 text-sky-200',       label: 'MEDIUM'   };
+  if (share >= bp.low)      return { bg: 'bg-sky-800/70',    border: 'border-sky-400',    text: 'text-sky-100',    barHex: '#0072b2', badge: 'bg-sky-950 text-sky-200',       label: 'LOW'      };
   return                           { bg: 'bg-slate-800/65',  border: 'border-slate-700',  text: 'text-slate-400',  barHex: '#475569', badge: 'bg-slate-800 text-slate-500',        label: 'TRACE'    };
 }
 
@@ -84,10 +84,10 @@ export const CATEGORY_STYLE: Record<FnCategory, { label: string; cls: string }> 
 };
 
 export const HOTSPOT_SCALE_ITEMS = [
-  { label: '≥20% Critical', bg: 'bg-rose-500/75',   border: 'border-rose-400'   },
-  { label: '10–20% High',   bg: 'bg-orange-500/65', border: 'border-orange-400' },
-  { label: '5–10% Medium',  bg: 'bg-amber-500/55',  border: 'border-amber-400'  },
-  { label: '2–5% Low',      bg: 'bg-cyan-700/45',   border: 'border-cyan-500'   },
+  { label: '≥20% Critical', bg: 'bg-orange-700/80', border: 'border-orange-300' },
+  { label: '10–20% High',   bg: 'bg-amber-500/60',  border: 'border-amber-300'  },
+  { label: '5–10% Medium',  bg: 'bg-sky-500/60',    border: 'border-sky-300'    },
+  { label: '2–5% Low',      bg: 'bg-sky-800/70',    border: 'border-sky-400'    },
   { label: '<2% Trace',     bg: 'bg-slate-800/65',  border: 'border-slate-700'  },
 ];
 

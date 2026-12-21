@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
-import { Cpu, Database, Zap, Activity, Info, Sliders, Flame, AlertTriangle, MemoryStick } from 'lucide-react';
+import { Cpu, Database, Zap, Activity, Info, Sliders, Flame, AlertTriangle, MemoryStick, Settings2 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import type { CallGraph, CallNode } from '../lib/sorobantypes';
 import { HeatmapCell } from './heatmap/HeatmapCell';
@@ -14,10 +14,10 @@ import { computeVisibleRange } from '../lib/heatmapVirtualizer';
  * Thresholds (in % share) that separate the five severity bands.
  * The user can adjust these in the legend panel.
  *
- *  share >= critical  → CRITICAL (rose)
- *  share >= high      → HIGH     (orange)
- *  share >= medium    → MEDIUM   (amber)
- *  share >= low       → LOW      (cyan)
+ *  share >= critical  → CRITICAL (vermilion)
+ *  share >= high      → HIGH     (amber)
+ *  share >= medium    → MEDIUM   (light blue)
+ *  share >= low       → LOW      (blue)
  *  otherwise          → TRACE    (slate)
  */
 export interface ScaleBreakpoints {
@@ -39,10 +39,12 @@ const DEFAULT_BREAKPOINTS: ScaleBreakpoints = {
 interface HeatmapLegendProps {
   breakpoints: ScaleBreakpoints;
   onChange: (next: ScaleBreakpoints) => void;
+  highContrast: boolean;
+  onHighContrastChange: (enabled: boolean) => void;
 }
 
 /** A configurable color-scale legend that lets users adjust severity thresholds. */
-export function HeatmapLegend({ breakpoints, onChange }: HeatmapLegendProps) {
+export function HeatmapLegend({ breakpoints, onChange, highContrast, onHighContrastChange }: HeatmapLegendProps) {
   const [editing, setEditing] = useState(false);
 
   const bands: Array<{
@@ -53,10 +55,10 @@ export function HeatmapLegend({ breakpoints, onChange }: HeatmapLegendProps) {
     border: string;
     text: string;
   }> = [
-    { key: 'critical', label: 'CRITICAL', desc: `≥ ${breakpoints.critical}%`,  bg: 'bg-rose-500/70',   border: 'border-rose-400',   text: 'text-rose-200'   },
-    { key: 'high',     label: 'HIGH',     desc: `≥ ${breakpoints.high}%`,      bg: 'bg-orange-500/60', border: 'border-orange-400', text: 'text-orange-200' },
-    { key: 'medium',   label: 'MEDIUM',   desc: `≥ ${breakpoints.medium}%`,    bg: 'bg-amber-500/50',  border: 'border-amber-400',  text: 'text-amber-200'  },
-    { key: 'low',      label: 'LOW',      desc: `≥ ${breakpoints.low}%`,       bg: 'bg-cyan-700/40',   border: 'border-cyan-500',   text: 'text-cyan-200'   },
+    { key: 'critical', label: 'CRITICAL', desc: `≥ ${breakpoints.critical}%`,  bg: 'bg-orange-700/80', border: 'border-orange-300', text: 'text-orange-100' },
+    { key: 'high',     label: 'HIGH',     desc: `≥ ${breakpoints.high}%`,      bg: 'bg-amber-500/60',  border: 'border-amber-300',  text: 'text-amber-100'  },
+    { key: 'medium',   label: 'MEDIUM',   desc: `≥ ${breakpoints.medium}%`,    bg: 'bg-sky-500/60',    border: 'border-sky-300',    text: 'text-sky-100'    },
+    { key: 'low',      label: 'LOW',      desc: `≥ ${breakpoints.low}%`,       bg: 'bg-sky-800/70',    border: 'border-sky-400',    text: 'text-sky-100'    },
     { key: null as unknown as keyof ScaleBreakpoints,
                        label: 'TRACE',    desc: `< ${breakpoints.low}%`,       bg: 'bg-slate-800/60',  border: 'border-slate-700',  text: 'text-slate-400'  },
   ];
@@ -89,7 +91,17 @@ export function HeatmapLegend({ breakpoints, onChange }: HeatmapLegendProps) {
           Scale Legend
         </span>
         <div className="flex items-center gap-2">
+          <label className="flex items-center gap-1.5 text-[9px] text-slate-400 normal-case tracking-normal">
+            <input
+              type="checkbox"
+              checked={highContrast}
+              onChange={(event) => onHighContrastChange(event.target.checked)}
+              className="accent-cyan-400"
+            />
+            High contrast
+          </label>
           <button
+            type="button"
             onClick={reset}
             title="Reset to defaults"
             className="text-[9px] text-slate-500 hover:text-slate-300 underline transition-colors"
@@ -97,6 +109,7 @@ export function HeatmapLegend({ breakpoints, onChange }: HeatmapLegendProps) {
             reset
           </button>
           <button
+            type="button"
             onClick={() => setEditing(e => !e)}
             title={editing ? 'Collapse threshold editor' : 'Edit thresholds'}
             className={cn(
@@ -116,7 +129,7 @@ export function HeatmapLegend({ breakpoints, onChange }: HeatmapLegendProps) {
         data-testid="legend-gradient-bar"
         className="h-3 w-full rounded-full overflow-hidden mb-2"
         style={{
-          background: 'linear-gradient(90deg, #475569 0%, #06b6d4 20%, #eab308 40%, #f97316 65%, #f43f5e 100%)',
+          background: 'linear-gradient(90deg, #475569 0%, #0072b2 25%, #56b4e9 50%, #e69f00 75%, #d55e00 100%)',
         }}
       />
 
@@ -125,10 +138,10 @@ export function HeatmapLegend({ breakpoints, onChange }: HeatmapLegendProps) {
         {bands.map(band => (
           <div key={band.label} className={cn('flex items-center gap-2 rounded px-2 py-1 border', band.bg, band.border)}>
             <span className="w-2 h-2 rounded-sm shrink-0" style={{
-              background: band.label === 'CRITICAL' ? '#f43f5e'
-                : band.label === 'HIGH'     ? '#f97316'
-                : band.label === 'MEDIUM'   ? '#eab308'
-                : band.label === 'LOW'      ? '#06b6d4'
+              background: band.label === 'CRITICAL' ? '#d55e00'
+                : band.label === 'HIGH'     ? '#e69f00'
+                : band.label === 'MEDIUM'   ? '#56b4e9'
+                : band.label === 'LOW'      ? '#0072b2'
                 : '#475569',
             }} />
             <span className={cn('font-bold w-14 shrink-0', band.text)}>{band.label}</span>
@@ -398,10 +411,10 @@ interface HotspotColors {
 }
 
 function hotspotColors(share: number, bp: ScaleBreakpoints = DEFAULT_BREAKPOINTS): HotspotColors {
-  if (share >= bp.critical) return { bg: 'bg-rose-500/75',   border: 'border-rose-400',   text: 'text-rose-100',   barHex: '#f43f5e', badge: 'bg-rose-900/80 text-rose-300',   label: 'CRITICAL' };
-  if (share >= bp.high)     return { bg: 'bg-orange-500/65', border: 'border-orange-400', text: 'text-orange-100', barHex: '#f97316', badge: 'bg-orange-900/80 text-orange-300', label: 'HIGH'     };
-  if (share >= bp.medium)   return { bg: 'bg-amber-500/55',  border: 'border-amber-400',  text: 'text-amber-100',  barHex: '#eab308', badge: 'bg-amber-900/80 text-amber-300',   label: 'MEDIUM'   };
-  if (share >= bp.low)      return { bg: 'bg-cyan-700/45',   border: 'border-cyan-500',   text: 'text-cyan-100',   barHex: '#06b6d4', badge: 'bg-cyan-900/80 text-cyan-300',     label: 'LOW'      };
+  if (share >= bp.critical) return { bg: 'bg-orange-700/80', border: 'border-orange-300', text: 'text-orange-100', barHex: '#d55e00', badge: 'bg-orange-950 text-orange-200', label: 'CRITICAL' };
+  if (share >= bp.high)     return { bg: 'bg-amber-500/60',  border: 'border-amber-300',  text: 'text-amber-100',  barHex: '#e69f00', badge: 'bg-amber-950 text-amber-200',   label: 'HIGH'     };
+  if (share >= bp.medium)   return { bg: 'bg-sky-500/60',    border: 'border-sky-300',    text: 'text-sky-100',    barHex: '#56b4e9', badge: 'bg-sky-950 text-sky-200',       label: 'MEDIUM'   };
+  if (share >= bp.low)      return { bg: 'bg-sky-800/70',    border: 'border-sky-400',    text: 'text-sky-100',    barHex: '#0072b2', badge: 'bg-sky-950 text-sky-200',       label: 'LOW'      };
   return                           { bg: 'bg-slate-800/65',  border: 'border-slate-700',  text: 'text-slate-400',  barHex: '#475569', badge: 'bg-slate-800 text-slate-500',        label: 'TRACE'    };
 }
 
@@ -426,6 +439,8 @@ function formatBytes(bytes: number): string {
 export function ResourceHeatmap({ resourceCost, callGraph, hotspotCells: customHotspotCells }: ResourceHeatmapProps) {
   type Tab = 'gauges' | 'ram' | 'hotspot' | 'footprint';
   const [activeTab, setActiveTab] = useState<Tab>('gauges');
+  const [breakpoints, setBreakpoints] = useState<ScaleBreakpoints>(DEFAULT_BREAKPOINTS);
+  const [highContrast, setHighContrast] = useState(false);
   const [hoveredCellId, setHoveredCellId] = useState<string | null>(null);
   const [tooltipPosition, setTooltipPosition] = useState<TooltipPosition | null>(null);
   const [hoveredRamId,      setHoveredRamId]      = useState<string | null>(null);
@@ -1033,7 +1048,12 @@ export function ResourceHeatmap({ resourceCost, callGraph, hotspotCells: customH
             </div>
 
             {/* Configurable legend */}
-            <HeatmapLegend breakpoints={breakpoints} onChange={setBreakpoints} />
+            <HeatmapLegend
+              breakpoints={breakpoints}
+              onChange={setBreakpoints}
+              highContrast={highContrast}
+              onHighContrastChange={setHighContrast}
+            />
 
             <div className="flex flex-col lg:flex-row gap-5">
 
@@ -1066,6 +1086,7 @@ export function ResourceHeatmap({ resourceCost, callGraph, hotspotCells: customH
                         top: visibleWindow.isVirtualized ? `${visibleWindow.offsetY}px` : 0,
                         left: 0,
                         right: 0,
+                        filter: highContrast ? 'contrast(1.35)' : undefined,
                       }}
                     >
                       {visibleCells.map((cell, idx) => {
@@ -1091,10 +1112,10 @@ export function ResourceHeatmap({ resourceCost, callGraph, hotspotCells: customH
                 {/* Colour legend */}
                 <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[9px] font-mono text-slate-500">
                   {[
-                    { label: `≥${breakpoints.critical}% Critical`, bg: 'bg-rose-500/75',   border: 'border-rose-400'   },
-                    { label: `${breakpoints.high}–${breakpoints.critical}% High`,   bg: 'bg-orange-500/65', border: 'border-orange-400' },
-                    { label: `${breakpoints.medium}–${breakpoints.high}% Medium`,  bg: 'bg-amber-500/55',  border: 'border-amber-400'  },
-                    { label: `${breakpoints.low}–${breakpoints.medium}% Low`,      bg: 'bg-cyan-700/45',   border: 'border-cyan-500'   },
+                    { label: `≥${breakpoints.critical}% Critical`, bg: 'bg-orange-700/80', border: 'border-orange-300' },
+                    { label: `${breakpoints.high}–${breakpoints.critical}% High`,   bg: 'bg-amber-500/60',  border: 'border-amber-300'  },
+                    { label: `${breakpoints.medium}–${breakpoints.high}% Medium`,  bg: 'bg-sky-500/60',    border: 'border-sky-300'    },
+                    { label: `${breakpoints.low}–${breakpoints.medium}% Low`,      bg: 'bg-sky-800/70',    border: 'border-sky-400'    },
                     { label: `<${breakpoints.low}% Trace`,     bg: 'bg-slate-800/65',  border: 'border-slate-700'  },
                   ].map(e => (
                     <span key={e.label} className="flex items-center gap-1">

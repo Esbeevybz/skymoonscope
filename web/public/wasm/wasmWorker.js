@@ -58,11 +58,20 @@ self.onmessage = (event) => {
   // being registered. If the import succeeded, this is a fast property lookup;
   // if it failed, we post an informative error instead of killing the worker.
   const api = self.SkyMoonScopeWasmValidation;
-  if (!api || typeof api.validateWasmModule !== 'function') {
+  if (!api || typeof api.validateWasmModule !== 'function' || typeof api.hasWasmMagic !== 'function') {
     self.postMessage({
       id,
       type: 'error',
       message: 'WASM validation module failed to load (importScripts did not populate SkyMoonScopeWasmValidation)',
+    });
+    return;
+  }
+
+  if (!api.hasWasmMagic(buffer)) {
+    self.postMessage({
+      id,
+      type: 'error',
+      message: 'File is not a valid WebAssembly binary.',
     });
     return;
   }
