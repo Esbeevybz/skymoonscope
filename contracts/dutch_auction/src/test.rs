@@ -1,5 +1,6 @@
 #![cfg(test)]
 use super::*;
+use proptest::prelude::*;
 use soroban_sdk::testutils::{Address as _, Events, Ledger, LedgerInfo};
 use soroban_sdk::{token, vec, Address, Env, IntoVal, Symbol, TryIntoVal, Vec};
 use token_contract::TokenClient;
@@ -67,6 +68,37 @@ fn test_dutch_auction() {
     // Check payment
     assert_eq!(payment_client.balance(&seller), 150);
     assert_eq!(auction_client.is_sold(), true);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    #[test]
+    fn fuzz_zero_reserve_price_cannot_be_accepted(
+        start_price in 1i128..1_000_000_000i128,
+        duration_ledgers in 1u32..100_000u32,
+    ) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let seller = Address::generate(&env);
+        let nft_contract = Address::generate(&env);
+        let payment_token = Address::generate(&env);
+        let auction_id = env.register(DutchAuction, ());
+        let auction = DutchAuctionClient::new(&env, &auction_id);
+
+        assert_eq!(
+            auction.try_initialize(
+                &seller,
+                &nft_contract,
+                &1,
+                &payment_token,
+                &start_price,
+                &0,
+                &duration_ledgers,
+            ),
+            Err(Ok(Error::InvalidReservePrice)),
+        );
+        assert!(auction.try_buy(&Address::generate(&env)).is_err());
+    }
 }
 
 #[test]

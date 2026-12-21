@@ -1,4 +1,4 @@
-use crate::contract::{Token, TokenClient, BurnEvent};
+use crate::contract::{Error, Token, TokenClient, BurnEvent};
 use emergency_guard::{GuardError, PauseType};
 use soroban_sdk::{testutils::Address as _, Address, Env, String, Symbol, vec, Vec, IntoVal, TryIntoVal};
 
@@ -29,6 +29,31 @@ fn test_mint_and_transfer() {
     client.transfer(&user1, &user2, &200);
     assert_eq!(client.balance(&user1), 800);
     assert_eq!(client.balance(&user2), 200);
+}
+
+#[test]
+fn test_mint_rejects_zero_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Token, ());
+    let client = TokenClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    client.initialize(
+        &admin,
+        &7,
+        &String::from_str(&env, "Test Token"),
+        &String::from_str(&env, "TEST"),
+    );
+
+    assert_eq!(
+        client.try_mint(&user, &0),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(client.balance(&user), 0);
+    assert_eq!(client.total_supply(), 0);
 }
 #[test]
 fn test_allowance() {

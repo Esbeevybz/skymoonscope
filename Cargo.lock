@@ -1843,6 +1843,7 @@ dependencies = [
 name = "soroban-dutch-auction-contract"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "soroban-sdk",
  "soroban-token-contract",
 ]

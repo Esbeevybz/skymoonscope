@@ -2516,6 +2516,42 @@ fn test_deposit_zero_amount() {
     assert!(shares > 0, "valid deposit should mint positive shares");
 }
 
+#[test]
+fn test_dust_deposit_that_rounds_to_zero_shares_is_rejected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let token_a = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let token_b = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let contract_id = e.register(LiquidityPool, ());
+    let client = LiquidityPoolClient::new(&e, &contract_id);
+    let user = Address::generate(&e);
+
+    client.initialize(&admin, &token_a, &token_b);
+
+    let token_a_admin = soroban_sdk::token::StellarAssetClient::new(&e, &token_a);
+    let token_b_admin = soroban_sdk::token::StellarAssetClient::new(&e, &token_b);
+    let token_a_client = soroban_sdk::token::Client::new(&e, &token_a);
+    let token_b_client = soroban_sdk::token::Client::new(&e, &token_b);
+    token_a_admin.mint(&user, &1_000_001);
+    token_b_admin.mint(&user, &2_000_001);
+    client.deposit(&user, &1_000_000, &2_000_000);
+
+    let shares_before = client.balance(&user);
+    assert_eq!(
+        client.try_deposit(&user, &1, &1),
+        Err(Ok(Error::InsufficientLiquidity))
+    );
+    assert_eq!(token_a_client.balance(&user), 1);
+    assert_eq!(token_b_client.balance(&user), 1);
+    assert_eq!(client.balance(&user), shares_before);
+}
+
 // --- Issue #42: zero-amount deposit edge case ---
 
 #[test]

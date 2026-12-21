@@ -1134,6 +1134,7 @@ impl LiquidityPool {
     ///
     /// An LP protocol fee ([`get_lp_fee_bps`](Self::get_lp_fee_bps)) is
     /// deducted from the gross shares before they are credited to `to`.
+    /// Deposits that would mint less than one LP share are rejected.
     ///
     /// # Parameters
     /// - `to`       – Recipient of the newly minted shares; must authorize the call.
@@ -1154,11 +1155,6 @@ impl LiquidityPool {
             return Err(Error::InvalidAmount);
         }
         let mut pool = load_pool(&e)?;
-        let client_a = soroban_sdk::token::Client::new(&e, &pool.token_a);
-        let client_b = soroban_sdk::token::Client::new(&e, &pool.token_b);
-        client_a.transfer(&to, &e.current_contract_address(), &amount_a);
-        client_b.transfer(&to, &e.current_contract_address(), &amount_b);
-
         let gross_shares = if pool.total_shares == 0 {
             let product = amount_a
                 .checked_mul(amount_b)
@@ -1187,6 +1183,14 @@ impl LiquidityPool {
         let lp_fee_bps = Self::get_lp_fee_bps(e.clone());
         let fee_shares = (gross_shares * lp_fee_bps) / 10_000;
         let net_shares = gross_shares - fee_shares;
+        if net_shares < 1 {
+            return Err(Error::InsufficientLiquidity);
+        }
+
+        let client_a = soroban_sdk::token::Client::new(&e, &pool.token_a);
+        let client_b = soroban_sdk::token::Client::new(&e, &pool.token_b);
+        client_a.transfer(&to, &e.current_contract_address(), &amount_a);
+        client_b.transfer(&to, &e.current_contract_address(), &amount_b);
 
         let user_key = DataKey::Balance(to.clone());
         let current = e
