@@ -29,6 +29,11 @@ import {
 } from 'lucide-react';
 
 const RECALCULATION_DEBOUNCE_MS = 50;
+const MAX_BASE_APY_PERCENTAGE = 200;
+
+function clampBaseApy(value: number): number {
+  return Number.isFinite(value) ? Math.min(MAX_BASE_APY_PERCENTAGE, Math.max(0, value)) : 0;
+}
 
 export interface StakingCalculatorProps {
   initialDeposit?: number;
@@ -52,8 +57,8 @@ export function StakingCalculator({
   const [lockDurationMonths, setLockDurationMonths] = useState<number>(() =>
     Math.min(36, Math.max(1, Math.round(initialDurationMonths))),
   );
-  const [baseApyPercentage, setBaseApyPercentage] = useState<number>(initialBaseApy);
-  const [baseApyInput, setBaseApyInput] = useState<string>(String(initialBaseApy));
+  const [baseApyPercentage, setBaseApyPercentage] = useState<number>(() => clampBaseApy(initialBaseApy));
+  const [baseApyInput, setBaseApyInput] = useState<string>(() => String(clampBaseApy(initialBaseApy)));
   const [annualInflationInput, setAnnualInflationInput] = useState<string>('3.0');
   const [inputErrors, setInputErrors] = useState<Record<string, string>>({});
   const [compoundFrequency, setCompoundFrequency] = useState<string>('monthly');
@@ -141,13 +146,15 @@ export function StakingCalculator({
   }, []);
 
   const handleBaseApyInputChange = useCallback((raw: string) => {
-    setBaseApyInput(raw);
     const parsed = Number(raw);
     if (raw.trim() === '' || Number.isNaN(parsed)) {
+      setBaseApyInput(raw);
       setBaseApyPercentage(0);
       setInputErrors((prev) => ({ ...prev, baseApy: 'Base APY must be a valid number.' }));
     } else {
-      setBaseApyPercentage(Math.max(0, parsed));
+      const bounded = clampBaseApy(parsed);
+      setBaseApyInput(String(bounded));
+      setBaseApyPercentage(bounded);
       setInputErrors((prev) => {
         if (!prev.baseApy) return prev;
         const { baseApy: _baseApy, ...rest } = prev;
@@ -197,8 +204,9 @@ export function StakingCalculator({
     setDepositAmount(scenario.depositAmount);
     setDepositInput(String(scenario.depositAmount));
     setLockDurationMonths(scenario.lockDurationMonths);
-    setBaseApyPercentage(scenario.baseApyPercentage);
-    setBaseApyInput(String(scenario.baseApyPercentage));
+    const baseApy = clampBaseApy(scenario.baseApyPercentage);
+    setBaseApyPercentage(baseApy);
+    setBaseApyInput(String(baseApy));
     setCompoundFrequency(scenario.compoundFrequency);
     setEnableTierMultiplier(scenario.enableTierMultiplier);
     setInputErrors({});
@@ -429,7 +437,7 @@ export function StakingCalculator({
                   id="base-apy-input"
                   type="number"
                   min="0"
-                  max="100"
+                  max={MAX_BASE_APY_PERCENTAGE}
                   step="0.1"
                   value={baseApyInput}
                   aria-invalid={Boolean(inputErrors.baseApy)}
@@ -448,14 +456,19 @@ export function StakingCalculator({
                 {inputErrors.baseApy}
               </p>
             )}
+            {baseApyPercentage > 100 && (
+              <p role="status" aria-live="polite" className="text-xs font-medium text-amber-300">
+                APY above 100% is unusually high and may not be sustainable.
+              </p>
+            )}
             <input
               type="range"
-              min="1"
-              max="50"
+              min="0"
+              max={MAX_BASE_APY_PERCENTAGE}
               step="0.5"
               value={Number.isFinite(baseApyPercentage) ? baseApyPercentage : 0}
               onChange={(e) => {
-                const next = Number(e.target.value);
+                const next = clampBaseApy(Number(e.target.value));
                 setBaseApyPercentage(next);
                 setBaseApyInput(String(next));
                 setInputErrors((prev) => {

@@ -123,7 +123,7 @@ export default function WasmUpload({
       const view = new DataView(buffer);
       const magic = view.getUint32(0, false); // big-endian: \0asm
       if (magic !== WASM_MAGIC) {
-        return "Invalid WASM magic bytes — file does not start with \\0asm. Ensure you uploaded a compiled Soroban contract.";
+        return "File is not a valid WebAssembly binary.";
       }
       const version = view.getUint32(4, true); // little-endian version field
       if (version !== 1) {

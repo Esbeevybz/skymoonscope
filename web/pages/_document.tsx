@@ -1,4 +1,5 @@
-import { Head, Html, Main, NextScript } from "next/document";
+import Document, { Head, Html, Main, NextScript } from "next/document";
+import type { DocumentContext, DocumentInitialProps } from "next/document";
 
 const themeInitializer = `
 (function() {
@@ -18,17 +19,31 @@ const themeInitializer = `
 })();
 `;
 
-export default function Document() {
-  return (
-    <Html>
-      <Head>
-        <meta name="color-scheme" content="dark light" />
-        <script dangerouslySetInnerHTML={{ __html: themeInitializer }} />
-      </Head>
-      <body>
-        <Main />
-        <NextScript />
-      </body>
-    </Html>
-  );
+type CustomDocumentProps = DocumentInitialProps & { nonce?: string };
+
+class CustomDocument extends Document<CustomDocumentProps> {
+  static async getInitialProps(ctx: DocumentContext): Promise<CustomDocumentProps> {
+    const initialProps = await Document.getInitialProps(ctx);
+    const nonceHeader = ctx.req?.headers['x-nonce'];
+    const nonce = Array.isArray(nonceHeader) ? nonceHeader[0] : nonceHeader;
+    return { ...initialProps, nonce };
+  }
+
+  render() {
+    const { nonce } = this.props;
+    return (
+      <Html>
+        <Head>
+          <meta name="color-scheme" content="dark light" />
+          <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themeInitializer }} />
+        </Head>
+        <body>
+          <Main />
+          <NextScript nonce={nonce} />
+        </body>
+      </Html>
+    );
+  }
 }
+
+export default CustomDocument;
