@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Share2, Copy, Check } from 'lucide-react';
 import { Toast } from './Toast';
+import ShareApi from '../lib/shareApi';
 
 interface ShareButtonProps {
   resultId?: string;
@@ -18,6 +19,8 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
   const [isOpen, setIsOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [shareId, setShareId] = useState<string | null>(null);
+  const [revocationToken, setRevocationToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [ttlDays, setTtlDays] = useState(7);
   const [error, setError] = useState<string | null>(null);
@@ -27,28 +30,31 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
     setError(null);
 
     try {
-      const response = await fetch('/api/shares', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          result: data,
-          ttl_days: ttlDays,
-          is_public: true,
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`Failed to create share: ${response.statusText}`);
-      }
-
-      const result = await response.json();
+      const result = await ShareApi.createShare(data, ttlDays, true);
       setShareUrl(result.share_url);
+      setShareId(result.share_id);
+      setRevocationToken(result.revocation_token);
       onShareSuccess?.(result.share_url);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to create share';
       setError(message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleRevokeShare = async () => {
+    if (!shareId || !revocationToken) return;
+
+    setIsLoading(true);
+    setError(null);
+    try {
+      await ShareApi.deleteShare(shareId, revocationToken);
+      setShareUrl(null);
+      setShareId(null);
+      setRevocationToken(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke share');
     } finally {
       setIsLoading(false);
     }
@@ -84,6 +90,11 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
 
             {!shareUrl ? (
               <div className="space-y-4">
+                {error && (
+                  <div className="bg-red-50 border border-red-200 rounded-lg p-3">
+                    <p className="text-sm text-red-700">{error}</p>
+                  </div>
+                )}
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-2">
                     Expiration (days)
@@ -99,12 +110,6 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
                   <p className="text-xs text-gray-500 mt-1">Link will expire after this period</p>
                 </div>
 
-                {error && (
-                  <div className="bg-red-50 border border-red-200 rounded-lg p-3">
-                    <p className="text-sm text-red-700">{error}</p>
-                  </div>
-                )}
-
                 <button
                   onClick={handleGenerateShareLink}
                   disabled={isLoading}
@@ -115,6 +120,11 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
               </div>
             ) : (
               <div className="space-y-4">
+                {error && (
+                  <div className="bg-red-50 border border-red-200 rounded-lg p-3">
+                    <p className="text-sm text-red-700">{error}</p>
+                  </div>
+                )}
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-2">
                     Share URL
@@ -135,6 +145,16 @@ export const ShareButton: React.FC<ShareButtonProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {revocationToken && (
+                  <button
+                    onClick={handleRevokeShare}
+                    disabled={isLoading}
+                    className="w-full px-4 py-2 bg-red-100 text-red-800 rounded-lg hover:bg-red-200 disabled:opacity-50 transition-colors"
+                  >
+                    {isLoading ? 'Revoking...' : 'Revoke Share Link'}
+                  </button>
+                )}
 
                 <button
                   onClick={() => setIsOpen(false)}

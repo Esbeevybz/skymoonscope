@@ -54,7 +54,8 @@ Create a new shareable link
 {
   "share_id": "abc123xyz789",
   "share_url": "https://skymoonscope.app/share/abc123xyz789",
-  "expires_at": "2026-11-17T23:07:06.899Z"
+  "expires_at": "2026-11-17T23:07:06.899Z",
+  "revocation_token": "returned-once-to-the-creator"
 }
 ```
 
@@ -94,7 +95,7 @@ Check if a share exists and is valid
 ```
 
 ##### DELETE /api/shares/:share_id
-Delete a shared result (future: requires auth)
+Revoke a shared result using the one-time token returned at creation. Send it in the `X-Share-Revocation-Token` header.
 
 **Response** (204 No Content)
 

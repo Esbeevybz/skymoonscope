@@ -1,6 +1,7 @@
 use crate::shared_results_domain::SharedResult;
 use chrono::{DateTime, Utc};
 use nanoid::nanoid;
+use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, SqlitePool};
 use tracing::{error, warn, info};
 
@@ -58,9 +59,9 @@ impl SharedResultsStore {
         let query = r#"
             INSERT INTO shared_results (
                 id, share_id, result_data, metadata, created_at, expires_at,
-                access_count, created_by, updated_at
+                access_count, created_by, revocation_token_hash, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#;
 
         sqlx::query(query)
@@ -72,6 +73,7 @@ impl SharedResultsStore {
             .bind(shared.expires_at.to_rfc3339())
             .bind(shared.access_count)
             .bind(&shared.created_by)
+            .bind(&shared.revocation_token_hash)
             .bind(now.to_rfc3339())
             .execute(&self.pool)
             .await
@@ -88,9 +90,9 @@ impl SharedResultsStore {
     pub async fn get_by_share_id(&self, share_id: &str) -> Result<SharedResult, SharedResultsStoreError> {
         let query = r#"
             SELECT id, share_id, result_data, metadata, created_at, expires_at,
-                   access_count, created_by, updated_at
+                   access_count, created_by, revocation_token_hash, updated_at
             FROM shared_results
-            WHERE share_id = ?
+            WHERE share_id = ? AND is_active = 1
         "#;
 
         let row = sqlx::query(query)
@@ -118,7 +120,7 @@ impl SharedResultsStore {
         let query = r#"
             UPDATE shared_results
             SET access_count = access_count + 1, updated_at = ?
-            WHERE share_id = ?
+            WHERE share_id = ? AND is_active = 1
         "#;
 
         sqlx::query(query)
@@ -138,7 +140,7 @@ impl SharedResultsStore {
     pub async fn exists(&self, share_id: &str) -> Result<bool, SharedResultsStoreError> {
         let query = r#"
             SELECT 1 FROM shared_results
-            WHERE share_id = ? AND expires_at > ?
+            WHERE share_id = ? AND is_active = 1 AND expires_at > ?
         "#;
 
         let exists = sqlx::query(query)
@@ -159,7 +161,7 @@ impl SharedResultsStore {
     pub async fn get_expiry(&self, share_id: &str) -> Result<Option<chrono::DateTime<Utc>>, SharedResultsStoreError> {
         let query = r#"
             SELECT expires_at FROM shared_results
-            WHERE share_id = ?
+            WHERE share_id = ? AND is_active = 1
         "#;
 
         let row = sqlx::query(query)
@@ -185,20 +187,35 @@ impl SharedResultsStore {
         }
     }
 
-    /// Delete an expired shared result
-    pub async fn delete(&self, share_id: &str) -> Result<(), SharedResultsStoreError> {
-        let query = "DELETE FROM shared_results WHERE share_id = ?";
-
-        sqlx::query(query)
+    /// Revoke a shared result using the one-time token returned at creation.
+    pub async fn revoke(
+        &self,
+        share_id: &str,
+        revocation_token: &str,
+    ) -> Result<(), SharedResultsStoreError> {
+        let token_hash = hex::encode(Sha256::digest(revocation_token.as_bytes()));
+        let result = sqlx::query(
+            r#"
+            UPDATE shared_results
+            SET is_active = 0, updated_at = ?
+            WHERE share_id = ? AND revocation_token_hash = ? AND is_active = 1
+            "#,
+        )
+            .bind(Utc::now().to_rfc3339())
             .bind(share_id)
+            .bind(token_hash)
             .execute(&self.pool)
             .await
             .map_err(|e| {
-                error!("Failed to delete shared result: {}", e);
+                error!("Failed to revoke shared result: {}", e);
                 SharedResultsStoreError::DatabaseError(e.to_string())
             })?;
 
-        info!("Deleted shared result: {}", share_id);
+        if result.rows_affected() == 0 {
+            return Err(SharedResultsStoreError::NotFound);
+        }
+
+        info!("Revoked shared result: {}", share_id);
         Ok(())
     }
 
@@ -322,6 +339,7 @@ impl SharedResultsStore {
             expires_at,
             access_count: row.get("access_count"),
             created_by: row.get("created_by"),
+            revocation_token_hash: row.get("revocation_token_hash"),
             updated_at: {
                 let updated_at_str: String = row.get("updated_at");
                 chrono::DateTime::parse_from_rfc3339(&updated_at_str)

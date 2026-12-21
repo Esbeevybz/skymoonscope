@@ -46,7 +46,8 @@ shared_results {
   {
     "share_id": "abc123xyz789",
     "share_url": "https://skymoonscope.app/share/abc123xyz789",
-    "expires_at": "2026-11-17T23:07:06.899Z"
+    "expires_at": "2026-11-17T23:07:06.899Z",
+    "revocation_token": "returned-once-to-the-creator"
   }
   ```
 
@@ -70,6 +71,7 @@ shared_results {
 ### 5. Security Considerations
 - **Rate Limiting**: Max 10 shares per minute per IP
 - **Expiration**: Default 7 days, configurable up to 90 days
+- **Revocation**: Creator receives a one-time revocation token; only its hash is stored
 - **Access Logging**: Track access_count for insights
 - **Public/Private**: Optional access control (future enhancement)
 - **Data Validation**: Sanitize input, validate result structure
