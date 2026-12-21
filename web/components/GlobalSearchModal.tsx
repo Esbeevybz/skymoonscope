@@ -60,6 +60,8 @@ export function GlobalSearchModal() {
   const [commands, setCommands] = useState(() => buildCommandRegistry());
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   // Load history from localStorage when the modal first opens.
   useEffect(() => {
@@ -167,13 +169,20 @@ export function GlobalSearchModal() {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (isSearchShortcut(event)) {
         event.preventDefault();
-        setOpen((prev) => !prev);
+        if (open) {
+          close();
+        } else {
+          const activeElement = document.activeElement;
+          returnFocusRef.current =
+            activeElement instanceof HTMLElement ? activeElement : null;
+          setOpen(true);
+        }
         return;
       }
 
       if (isDismissShortcut(event) && open) {
         event.preventDefault();
-        setOpen(false);
+        close();
       }
     };
 
@@ -181,6 +190,20 @@ export function GlobalSearchModal() {
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
+  }, [close, open]);
+
+  useEffect(() => {
+    if (open) {
+      wasOpenRef.current = true;
+      return;
+    }
+
+    if (!wasOpenRef.current) return;
+    wasOpenRef.current = false;
+
+    const returnFocusTarget = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (returnFocusTarget?.isConnected) returnFocusTarget.focus();
   }, [open]);
 
   // Focus the input and lock background scroll while the overlay is up.

@@ -7,7 +7,7 @@ This document describes the implementation of shareable links for profiling resu
 ## Features
 
 - **Generate Shareable Links**: Users can create short, unique URLs that point to specific profiling results
-- **Configurable Expiration**: Links expire after a configurable period (1-90 days, default 30 days)
+- **Configurable Expiration**: Links expire after a configurable period (1-90 days, default 7 days)
 - **Access Tracking**: Track how many times each shared result has been viewed
 - **Public/Private**: Support for future enhancements like access control
 - **Read-Only Sharing**: Shared results are read-only to prevent accidental modifications
@@ -44,7 +44,7 @@ Create a new shareable link
 ```json
 {
   "result": { /* profiling result object */ },
-  "ttl_days": 30,
+  "ttl_days": 7,
   "is_public": true
 }
 ```
@@ -54,7 +54,8 @@ Create a new shareable link
 {
   "share_id": "abc123xyz789",
   "share_url": "https://skymoonscope.app/share/abc123xyz789",
-  "expires_at": "2026-11-17T23:07:06.899Z"
+  "expires_at": "2026-11-17T23:07:06.899Z",
+  "revocation_token": "returned-once-to-the-creator"
 }
 ```
 
@@ -94,7 +95,7 @@ Check if a share exists and is valid
 ```
 
 ##### DELETE /api/shares/:share_id
-Delete a shared result (future: requires auth)
+Revoke a shared result using the one-time token returned at creation. Send it in the `X-Share-Revocation-Token` header.
 
 **Response** (204 No Content)
 

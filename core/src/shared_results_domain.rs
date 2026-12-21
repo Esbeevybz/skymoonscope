@@ -21,6 +21,9 @@ pub struct SharedResult {
     pub access_count: i32,
     /// Optional identifier of who created this share
     pub created_by: Option<String>,
+    /// Hash of the one-time token used to revoke this share.
+    #[serde(skip)]
+    pub revocation_token_hash: Option<String>,
     /// Last updated timestamp
     pub updated_at: DateTime<Utc>,
 }
@@ -46,6 +49,7 @@ impl SharedResult {
             expires_at,
             access_count: 0,
             created_by,
+            revocation_token_hash: None,
             updated_at: now,
         }
     }
@@ -73,7 +77,7 @@ impl SharedResult {
 pub struct CreateShareRequest {
     /// The profiling result to share (JSON string or object)
     pub result: serde_json::Value,
-    /// Time-to-live in days (default: 30, max: 90)
+    /// Time-to-live in days (default: 7, max: 90)
     #[serde(default = "default_ttl_days")]
     pub ttl_days: i64,
     /// Whether this share is public (default: true)
@@ -82,7 +86,7 @@ pub struct CreateShareRequest {
 }
 
 fn default_ttl_days() -> i64 {
-    30
+    7
 }
 
 fn default_is_public() -> bool {
@@ -113,15 +117,23 @@ pub struct CreateShareResponse {
     pub share_url: String,
     /// When this share will expire
     pub expires_at: DateTime<Utc>,
+    /// One-time token required to revoke this share.
+    pub revocation_token: String,
 }
 
 impl CreateShareResponse {
-    pub fn new(share_id: String, base_url: &str, expires_at: DateTime<Utc>) -> Self {
+    pub fn new(
+        share_id: String,
+        base_url: &str,
+        expires_at: DateTime<Utc>,
+        revocation_token: String,
+    ) -> Self {
         let share_url = format!("{}/share/{}", base_url.trim_end_matches('/'), share_id);
         Self {
             share_id,
             share_url,
             expires_at,
+            revocation_token,
         }
     }
 }
