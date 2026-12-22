@@ -105,10 +105,12 @@ struct AppConfig {
     jwt_private_key: Option<String>,
     /// Stellar network passphrase
     network_passphrase: String,
-    /// Redis URL reserved for the distributed cache migration (issue #65).
-    /// Unused in the MVP in-memory implementation — present so the config
-    /// surface is stable when Redis is wired in.
+    /// Redis URL used by the job queue and leader lock.
     redis_url: String,
+    /// Enable Redis Cluster routing for the leader lock (default false).
+    redis_cluster_enabled: bool,
+    /// Maximum Redis Cluster redirects/retries for the leader lock.
+    redis_cluster_max_retries: u32,
     /// JSON-encoded array of RPC provider objects. Example:
     /// ```json
     /// [
@@ -332,6 +334,8 @@ fn load_config() -> Result<AppConfig, ConfigError> {
         .set_default("soroban_rpc_url", "https://soroban-testnet.stellar.org")?
         .set_default("network_passphrase", "Test SDF Network ; September 2015")?
         .set_default("redis_url", "redis://127.0.0.1:6379")?
+        .set_default("redis_cluster_enabled", false)?
+        .set_default("redis_cluster_max_retries", 5)?
         .set_default("rpc_providers", "")?
         .set_default("registry_instance_id", "")?
         .set_default("registry_public_url", "")?
@@ -2786,13 +2790,28 @@ async fn main() {
             market_data_cache_ttl: std::time::Duration::from_secs(config.fee_market_cache_ttl_secs),
         };
 
-        let leader_redis_client = redis::Client::open(config.redis_url.as_str())
-            .expect("Failed to create Redis client for leader lock");
-        let leader_lock = Arc::new(leader_lock::RedisLeaderLock::new(
-            leader_redis_client,
-            "sky-moon-scope:leader:fee_collector",
-            std::time::Duration::from_secs(config.fee_collection_interval_secs.max(1) * 3),
-        ));
+        let leader_lock = if config.redis_cluster_enabled {
+            let cluster_client = redis::cluster::ClusterClient::builder([config.redis_url.as_str()])
+                .retries(config.redis_cluster_max_retries)
+                .min_retry_wait(10)
+                .max_retry_wait(250)
+                .build()
+                .expect("Failed to create Redis Cluster client for leader lock");
+            leader_lock::RedisLeaderLock::new_cluster(
+                cluster_client,
+                "sky-moon-scope:leader:fee_collector",
+                std::time::Duration::from_secs(config.fee_collection_interval_secs.max(1) * 3),
+            )
+        } else {
+            let leader_redis_client = redis::Client::open(config.redis_url.as_str())
+                .expect("Failed to create Redis client for leader lock");
+            leader_lock::RedisLeaderLock::new(
+                leader_redis_client,
+                "sky-moon-scope:leader:fee_collector",
+                std::time::Duration::from_secs(config.fee_collection_interval_secs.max(1) * 3),
+            )
+        };
+        let leader_lock = Arc::new(leader_lock);
 
         let collector = Arc::new(FeeCollector::new(
             Arc::clone(&registry),
