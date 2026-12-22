@@ -57,6 +57,7 @@ services:
       - DATABASE_URL=postgres://skymoonscope:${POSTGRES_PASSWORD}@postgres:5432/skymoonscope
       - REDIS_URL=redis://redis:6379
       - SOROBAN_RPC_URL=http://soroban-rpc:8000
+      - SHARED_RESULT_TTL_DAYS=${SHARED_RESULT_TTL_DAYS:-30}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 10s

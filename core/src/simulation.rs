@@ -1404,7 +1404,9 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
         self.rpc_throttle.wait("getLedgerEntries").await;
-        let response = req_builder.send().await?;
+        let response = crate::trace_propagation::with_traceparent(req_builder)
+            .send()
+            .await?;
         self.rpc_throttle
             .observe("getLedgerEntries", response.headers())
             .await;
@@ -1472,7 +1474,10 @@ impl SimulationEngine {
         };
 
         self.rpc_throttle.wait("getLedgerEntries").await;
-        let response2 = self.client.post(&url).json(&req2).send().await?;
+        let response2 =
+            crate::trace_propagation::with_traceparent(self.client.post(&url).json(&req2))
+                .send()
+                .await?;
         self.rpc_throttle
             .observe("getLedgerEntries", response2.headers())
             .await;
@@ -1558,7 +1563,9 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
         self.rpc_throttle.wait("simulateTransaction").await;
-        let response = req_builder.send().await?;
+        let response = crate::trace_propagation::with_traceparent(req_builder)
+            .send()
+            .await?;
         self.rpc_throttle
             .observe("simulateTransaction", response.headers())
             .await;
@@ -1657,6 +1664,33 @@ impl SimulationEngine {
 
         let transaction_xdr = self.create_invoke_transaction(contract_id, function_name, args)?;
         self.simulate_transaction(&transaction_xdr).await
+    }
+
+    /// Simulate a contract invocation until it completes or its caller
+    /// cancels the request. Dropping the selected simulation future also
+    /// interrupts any in-flight async RPC request.
+    pub async fn simulate_from_contract_id_with_cancellation(
+        &self,
+        contract_id: &str,
+        function_name: &str,
+        args: Vec<String>,
+        ledger_overrides: Option<HashMap<String, String>>,
+        protocol_version: Option<u32>,
+        enable_experimental: Option<bool>,
+        cancellation: CancellationToken,
+    ) -> Result<SimulationResult, SimulationError> {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(SimulationError::Cancelled),
+            result = self.simulate_from_contract_id(
+                contract_id,
+                function_name,
+                args,
+                ledger_overrides,
+                protocol_version,
+                enable_experimental,
+            ) => result,
+        }
     }
 
     /// Optimized limit discovery via binary search
@@ -2456,7 +2490,10 @@ impl SimulationEngine {
         }
 
         self.rpc_throttle.wait("simulateTransaction").await;
-        let response = tokio::time::timeout(self.request_timeout, req_builder.send())
+        let response = tokio::time::timeout(
+            self.request_timeout,
+            crate::trace_propagation::with_traceparent(req_builder).send(),
+        )
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
             .map_err(|e| {
@@ -2719,7 +2756,10 @@ impl SimulationEngine {
         }
 
         self.rpc_throttle.wait("getLedgerEntries").await;
-        let response = tokio::time::timeout(self.request_timeout, req_builder.send())
+        let response = tokio::time::timeout(
+            self.request_timeout,
+            crate::trace_propagation::with_traceparent(req_builder).send(),
+        )
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
             .map_err(|e| SimulationError::RpcRequestFailed(format!("Network error: {}", e)))?;
@@ -3970,6 +4010,27 @@ mod tests {
             result,
             Err(SimulationError::InsufficientConsensusProviders(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_contract_simulation_stops_before_rpc_work() {
+        let engine = SimulationEngine::new("https://unused.example.com".to_string());
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let result = engine
+            .simulate_from_contract_id_with_cancellation(
+                "",
+                "test",
+                vec![],
+                None,
+                None,
+                None,
+                cancellation,
+            )
+            .await;
+
+        assert!(matches!(result, Err(SimulationError::Cancelled)));
     }
 
     #[test]
