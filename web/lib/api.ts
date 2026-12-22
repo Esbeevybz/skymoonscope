@@ -2,8 +2,8 @@
 
 import type { AnalyzeResponse } from './sorobantypes';
 import { loadSettings, resolveEndpoint } from './userSettings';
-import { useQuery } from '@tanstack/react-query';
-import React, { useCallback, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useDropzone, FileRejection } from 'react-dropzone';
 import { parseWasmError } from '../lib/errorHandling';
 import { arrayBufferToBase64 } from '../lib/utils';
@@ -112,6 +112,55 @@ export function useProfileQuery(contractId: string | null | undefined, token?: s
     staleTime: PROFILE_STALE_TIME,
     gcTime: 5 * 60_000,
   });
+}
+
+// ─── Offline / reconnect cache refresh ────────────────────────────────────────
+
+/**
+ * Invalidate every cached query so that mounted queries refetch fresh data.
+ *
+ * Centralised here so the offline banner (and any other reconnect handler) can
+ * trigger a single refresh without knowing about individual query keys.
+ */
+export function refreshAllQueries(queryClient: ReturnType<typeof useQueryClient>): Promise<void> {
+  return queryClient.invalidateQueries();
+}
+
+/**
+ * Listen for the browser `online` event and refresh all cached queries when
+ * connectivity is restored.
+ *
+ * Returns the current online status so callers can render an offline banner
+ * without duplicating the `navigator.onLine` / event listener wiring.
+ */
+export function useOnlineRefresh(): boolean {
+  const queryClient = useQueryClient();
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      void refreshAllQueries(queryClient);
+    };
+
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [queryClient]);
+
+  return isOnline;
 }
 interface ErrorDetails {
   title: string;

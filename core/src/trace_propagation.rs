@@ -2,7 +2,8 @@
 
 use opentelemetry::{
     global,
-    propagation::{Extractor, Injector},
+    propagation::{Extractor, Injector, TextMapPropagator},
+    trace::TraceContextExt,
 };
 use std::collections::HashMap;
 use tracing::Span;
@@ -14,6 +15,41 @@ pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// Tracing span field name holding the request identifier.
 pub const REQUEST_ID_FIELD: &str = "request_id";
+
+/// Return the W3C trace context for the active span when it has a valid
+/// OpenTelemetry context.
+pub fn current_traceparent() -> Option<String> {
+    let span_context = Span::current().context().span().span_context().clone();
+    span_context.is_valid().then(|| {
+        format!(
+            "00-{}-{}-{:02x}",
+            span_context.trace_id(),
+            span_context.span_id(),
+            span_context.trace_flags().to_u8()
+        )
+    })
+}
+
+/// Attach the active span's trace context to an outbound HTTP request.
+pub fn with_traceparent(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match current_traceparent() {
+        Some(traceparent) => request.header("traceparent", traceparent),
+        None => request,
+    }
+}
+
+/// Attach a valid incoming W3C trace context as the parent of `span`.
+pub fn set_traceparent_parent(span: &Span, incoming: Option<&str>) {
+    let Some(value) = incoming else {
+        return;
+    };
+    let carrier = HashMap::from([("traceparent".to_string(), value.to_string())]);
+    let context = opentelemetry_sdk::propagation::TraceContextPropagator::new()
+        .extract(&MapExtractor(&carrier));
+    if context.span().span_context().is_valid() {
+        span.set_parent(context);
+    }
+}
 
 /// Generate a fresh UUID v4 request identifier.
 pub fn generate_request_id() -> String {
@@ -108,6 +144,7 @@ mod tests {
     use opentelemetry::trace::{SpanContext, TraceContextExt, TraceFlags, TraceId, TraceState};
     use opentelemetry_sdk::propagation::TraceContextPropagator;
     use tracing_subscriber::layer::SubscriberExt;
+    use opentelemetry::trace::TracerProvider as _;
 
     #[test]
     fn captured_message_injects_w3c_traceparent() {
@@ -160,5 +197,79 @@ mod tests {
     fn empty_incoming_request_id_generates_new_one() {
         let (request_id, _span) = start_request_span(Some("   "));
         assert!(Uuid::parse_str(&request_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rpc_request_preserves_active_trace_context_over_http() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use crate::engine::{RealRpcProvider, SimulationProvider};
+        use std::net::SocketAddr;
+        use tokio::sync::mpsc;
+        use tracing::Instrument;
+
+        async fn receive_rpc(
+            State(sender): State<mpsc::UnboundedSender<String>>,
+            headers: axum::http::HeaderMap,
+        ) -> Json<serde_json::Value> {
+            if let Some(value) = headers
+                .get("traceparent")
+                .and_then(|value| value.to_str().ok())
+            {
+                let _ = sender.send(value.to_string());
+            }
+            Json(serde_json::json!({
+                "result": {
+                    "transactionData": "AAA",
+                    "latestLedger": 1,
+                    "cost": {
+                        "cpuInsns": "100",
+                        "memBytes": "50"
+                    }
+                }
+            }))
+        }
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let provider = opentelemetry_sdk::trace::TracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("rpc-test")));
+        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/rpc", post(receive_rpc))
+            .with_state(sender);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local RPC listener");
+        let address: SocketAddr = listener.local_addr().expect("get local RPC address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve test RPC");
+        });
+
+        let parent = opentelemetry::Context::new().with_remote_span_context(SpanContext::new(
+            TraceId::from(1),
+            opentelemetry::trace::SpanId::from(2),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        ));
+        let span = tracing::info_span!("rpc-client");
+        span.set_parent(parent);
+        let provider = RealRpcProvider::new(format!("http://{address}/rpc"));
+        provider
+            .simulate_transaction("transaction-xdr")
+            .instrument(span)
+            .await
+            .expect("simulate through local RPC server");
+
+        let header = receiver.recv().await.expect("RPC server received traceparent");
+        let parts: Vec<_> = header.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "00");
+        assert_eq!(parts[1], TraceId::from(1).to_string());
+        assert_eq!(parts[3], "01");
+
+        server.abort();
     }
 }

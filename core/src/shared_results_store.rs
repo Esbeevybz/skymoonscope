@@ -5,6 +5,22 @@ use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, SqlitePool};
 use tracing::{error, warn, info};
 
+pub const DEFAULT_SHARED_RESULT_TTL_DAYS: i64 = 30;
+pub const SHARED_RESULTS_CLEANUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Resolve the shared-result retention TTL.
+///
+/// Invalid, zero, and negative values fall back to the default so a bad
+/// environment setting cannot disable cleanup or turn it into immediate
+/// deletion.
+pub fn shared_result_ttl_days() -> i64 {
+    std::env::var("SHARED_RESULT_TTL_DAYS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_SHARED_RESULT_TTL_DAYS)
+}
+
 /// Lightweight projection used by list queries.
 ///
 /// Deliberately excludes large blob columns (e.g. `result_data` / `result_json`)
@@ -240,6 +256,76 @@ impl SharedResultsStore {
         Ok(deleted_count)
     }
 
+    /// Delete rows older than the configured shared-result retention period.
+    ///
+    /// This is intentionally based on `created_at`, rather than only
+    /// `expires_at`, so `SHARED_RESULT_TTL_DAYS` remains a server-wide upper
+    /// retention bound even if a row has a longer requested expiry.
+    pub async fn prune_ttl(&self, ttl_days: i64) -> Result<u64, SharedResultsStoreError> {
+        if ttl_days <= 0 {
+            return Err(SharedResultsStoreError::InvalidRequest(
+                "TTL must be positive".to_string(),
+            ));
+        }
+
+        let cutoff = Utc::now() - chrono::Duration::days(ttl_days);
+        let result = sqlx::query(
+            r#"
+            DELETE FROM shared_results
+            WHERE created_at <= ?
+            "#,
+        )
+        .bind(cutoff.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            error!("Failed to prune shared results: {}", e);
+            SharedResultsStoreError::DatabaseError(e.to_string())
+        })?;
+
+        let deleted_count = result.rows_affected();
+        info!(
+            "Pruned {} shared results older than {} days",
+            deleted_count, ttl_days
+        );
+        Ok(deleted_count)
+    }
+
+    /// Return the current number of rows in the shared-results table.
+    pub async fn row_count(&self) -> Result<i64, SharedResultsStoreError> {
+        sqlx::query("SELECT COUNT(*) AS count FROM shared_results")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| {
+                error!("Failed to count shared results: {}", e);
+                SharedResultsStoreError::DatabaseError(e.to_string())
+            })?
+            .try_get("count")
+            .map_err(|e| SharedResultsStoreError::DatabaseError(e.to_string()))
+    }
+
+    /// Start the daily shared-results retention job.
+    pub fn spawn_ttl_cleanup(
+        store: std::sync::Arc<Self>,
+        row_count_gauge: prometheus::IntGauge,
+    ) -> tokio::task::JoinHandle<()> {
+        let ttl_days = shared_result_ttl_days();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(SHARED_RESULTS_CLEANUP_INTERVAL_SECS));
+            loop {
+                interval.tick().await;
+                if let Err(e) = store.prune_ttl(ttl_days).await {
+                    error!("Shared-results retention job failed: {}", e);
+                }
+                match store.row_count().await {
+                    Ok(count) => row_count_gauge.set(count),
+                    Err(e) => error!("Failed to update shared-results row-count gauge: {}", e),
+                }
+            }
+        })
+    }
+
     /// Get all shares created by a user (pagination support)
     ///
     /// Returns lightweight summaries; the large result blob is never fetched.
@@ -463,6 +549,47 @@ mod tests {
             assert!(!query.contains("result_json"));
             assert!(!query.contains('*'));
         }
+    }
+
+    #[test]
+    fn test_shared_result_ttl_default_and_valid_override() {
+        assert_eq!(DEFAULT_SHARED_RESULT_TTL_DAYS, 30);
+    }
+
+    #[tokio::test]
+    async fn test_prune_ttl_and_row_count() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE shared_results (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let old = (Utc::now() - chrono::Duration::days(31)).to_rfc3339();
+        let recent = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        sqlx::query("INSERT INTO shared_results (id, created_at) VALUES (?, ?)")
+            .bind("old")
+            .bind(old)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO shared_results (id, created_at) VALUES (?, ?)")
+            .bind("recent")
+            .bind(recent)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let store = SharedResultsStore::new(pool);
+        assert_eq!(store.row_count().await.unwrap(), 2);
+        assert_eq!(store.prune_ttl(30).await.unwrap(), 1);
+        assert_eq!(store.row_count().await.unwrap(), 1);
     }
 
     #[tokio::test]

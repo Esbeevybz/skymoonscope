@@ -35,6 +35,16 @@ pub enum SimulationError {
     #[error("RPC node timeout")]
     NodeTimeout,
 
+    /// A simulation deadline was exceeded (request timeout, local-runner
+    /// deadline, or cancellation due to timeout). Retriable.
+    #[error("Simulation timed out: {0}")]
+    Timeout(String),
+
+    /// The contract panicked or trapped during host execution. Terminal —
+    /// retrying will not change the outcome.
+    #[error("Contract panicked: {message}")]
+    ContractPanic { message: String },
+
     #[error("Node returned an error: {0}")]
     NodeError(String),
 
@@ -93,7 +103,12 @@ impl SimulationError {
     /// (`ExecutionFailed`, `InvalidContract`, bad input) is terminal —
     /// retrying on RPC would hide a real bug.
     pub fn is_retriable(&self) -> bool {
-        matches!(self, SimulationError::LocalUnavailable)
+        matches!(
+            self,
+            SimulationError::LocalUnavailable
+                | SimulationError::Timeout(_)
+                | SimulationError::NodeTimeout
+        )
     }
 }
 
@@ -105,7 +120,13 @@ impl SimulationError {
 /// for debugging but carries no retry meaning at the API boundary.
 impl From<soroban_env_host::HostError> for SimulationError {
     fn from(e: soroban_env_host::HostError) -> Self {
-        SimulationError::ExecutionFailed(format!("{e:?}"))
+        let debug = format!("{e:?}");
+        let lower = debug.to_ascii_lowercase();
+        if lower.contains("panic") || lower.contains("trap") {
+            SimulationError::ContractPanic { message: debug }
+        } else {
+            SimulationError::ExecutionFailed(debug)
+        }
     }
 }
 
@@ -1389,7 +1410,9 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
         self.rpc_throttle.wait("getLedgerEntries").await;
-        let response = req_builder.send().await?;
+        let response = crate::trace_propagation::with_traceparent(req_builder)
+            .send()
+            .await?;
         self.rpc_throttle
             .observe("getLedgerEntries", response.headers())
             .await;
@@ -1457,7 +1480,10 @@ impl SimulationEngine {
         };
 
         self.rpc_throttle.wait("getLedgerEntries").await;
-        let response2 = self.client.post(&url).json(&req2).send().await?;
+        let response2 =
+            crate::trace_propagation::with_traceparent(self.client.post(&url).json(&req2))
+                .send()
+                .await?;
         self.rpc_throttle
             .observe("getLedgerEntries", response2.headers())
             .await;
@@ -1543,7 +1569,9 @@ impl SimulationEngine {
             req_builder = req_builder.header(header, value);
         }
         self.rpc_throttle.wait("simulateTransaction").await;
-        let response = req_builder.send().await?;
+        let response = crate::trace_propagation::with_traceparent(req_builder)
+            .send()
+            .await?;
         self.rpc_throttle
             .observe("simulateTransaction", response.headers())
             .await;
@@ -1642,6 +1670,33 @@ impl SimulationEngine {
 
         let transaction_xdr = self.create_invoke_transaction(contract_id, function_name, args)?;
         self.simulate_transaction(&transaction_xdr).await
+    }
+
+    /// Simulate a contract invocation until it completes or its caller
+    /// cancels the request. Dropping the selected simulation future also
+    /// interrupts any in-flight async RPC request.
+    pub async fn simulate_from_contract_id_with_cancellation(
+        &self,
+        contract_id: &str,
+        function_name: &str,
+        args: Vec<String>,
+        ledger_overrides: Option<HashMap<String, String>>,
+        protocol_version: Option<u32>,
+        enable_experimental: Option<bool>,
+        cancellation: CancellationToken,
+    ) -> Result<SimulationResult, SimulationError> {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(SimulationError::Cancelled),
+            result = self.simulate_from_contract_id(
+                contract_id,
+                function_name,
+                args,
+                ledger_overrides,
+                protocol_version,
+                enable_experimental,
+            ) => result,
+        }
     }
 
     /// Optimized limit discovery via binary search
@@ -1980,7 +2035,9 @@ impl SimulationEngine {
 
     fn is_significant_search_failure(err: &SimulationError) -> bool {
         match err {
-            SimulationError::NodeTimeout | SimulationError::NetworkError(_) => true,
+            SimulationError::NodeTimeout
+            | SimulationError::Timeout(_)
+            | SimulationError::NetworkError(_) => true,
             SimulationError::RpcRequestFailed(msg) => {
                 msg.starts_with("HTTP error:")
                     || msg.starts_with("Network error:")
@@ -2439,7 +2496,10 @@ impl SimulationEngine {
         }
 
         self.rpc_throttle.wait("simulateTransaction").await;
-        let response = tokio::time::timeout(self.request_timeout, req_builder.send())
+        let response = tokio::time::timeout(
+            self.request_timeout,
+            crate::trace_propagation::with_traceparent(req_builder).send(),
+        )
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
             .map_err(|e| {
@@ -2702,7 +2762,10 @@ impl SimulationEngine {
         }
 
         self.rpc_throttle.wait("getLedgerEntries").await;
-        let response = tokio::time::timeout(self.request_timeout, req_builder.send())
+        let response = tokio::time::timeout(
+            self.request_timeout,
+            crate::trace_propagation::with_traceparent(req_builder).send(),
+        )
             .await
             .map_err(|_| SimulationError::NodeTimeout)?
             .map_err(|e| SimulationError::RpcRequestFailed(format!("Network error: {}", e)))?;
@@ -4004,6 +4067,27 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn cancelled_contract_simulation_stops_before_rpc_work() {
+        let engine = SimulationEngine::new("https://unused.example.com".to_string());
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let result = engine
+            .simulate_from_contract_id_with_cancellation(
+                "",
+                "test",
+                vec![],
+                None,
+                None,
+                None,
+                cancellation,
+            )
+            .await;
+
+        assert!(matches!(result, Err(SimulationError::Cancelled)));
+    }
+
     #[test]
     fn test_simulation_error_consensus_mismatch_display() {
         let err = SimulationError::ConsensusMismatch(
@@ -5172,6 +5256,22 @@ mod tests {
         let bad_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
         let res = profile_contract(bad_wasm, "foo".to_string(), vec![], None, None);
         assert!(res.is_err(), "should return error rather than panicking");
+    }
+
+    #[test]
+    fn test_timeout_error_is_retriable() {
+        let err = SimulationError::Timeout("deadline exceeded".to_string());
+        assert!(err.is_retriable());
+        assert!(matches!(err, SimulationError::Timeout(_)));
+    }
+
+    #[test]
+    fn test_contract_panic_error_is_terminal() {
+        let err = SimulationError::ContractPanic {
+            message: "host trap".to_string(),
+        };
+        assert!(!err.is_retriable());
+        assert!(matches!(err, SimulationError::ContractPanic { .. }));
     }
 }
 

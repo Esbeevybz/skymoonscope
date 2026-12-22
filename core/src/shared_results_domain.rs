@@ -86,7 +86,11 @@ pub struct CreateShareRequest {
 }
 
 fn default_ttl_days() -> i64 {
-    7
+    std::env::var("SHARED_RESULT_TTL_DAYS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| value > 0)
+        .unwrap_or(30)
 }
 
 fn default_is_public() -> bool {

@@ -186,7 +186,10 @@ pub async fn deliver_profiling_webhook(
             }
         }
 
-        match request.send().await {
+        match crate::trace_propagation::with_traceparent(request)
+            .send()
+            .await
+        {
             Ok(response) => {
                 if response.status().is_success() {
                     debug!(

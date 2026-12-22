@@ -143,12 +143,11 @@ async fn handle_rpc(
             "id": 1
         });
 
-        match state
-            .client
-            .post(&state.rpc_url)
-            .json(&simulate_req)
-            .send()
-            .await
+        match sky_moon_scope_core::trace_propagation::with_traceparent(
+            state.client.post(&state.rpc_url).json(&simulate_req),
+        )
+        .send()
+        .await
         {
             Ok(resp) => {
                 let result: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -173,12 +172,11 @@ async fn handle_rpc(
                     "id": 1
                 });
 
-                if let Ok(gas_resp) = state
-                    .client
-                    .post(&state.rpc_url)
-                    .json(&gas_req)
-                    .send()
-                    .await
+                if let Ok(gas_resp) = sky_moon_scope_core::trace_propagation::with_traceparent(
+                    state.client.post(&state.rpc_url).json(&gas_req),
+                )
+                .send()
+                .await
                 {
                     let gas_body: serde_json::Value = gas_resp.json().await.unwrap_or_default();
                     let gas_used = gas_body
@@ -223,7 +221,12 @@ async fn handle_rpc(
         }
     }
 
-    match state.client.post(&state.rpc_url).json(&req).send().await {
+    match sky_moon_scope_core::trace_propagation::with_traceparent(
+        state.client.post(&state.rpc_url).json(&req),
+    )
+    .send()
+    .await
+    {
         Ok(resp) => {
             let body: serde_json::Value = resp.json().await.unwrap_or_default();
             Json(RpcResponse {
