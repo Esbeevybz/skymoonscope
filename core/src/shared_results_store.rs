@@ -1,8 +1,21 @@
 use crate::shared_results_domain::SharedResult;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nanoid::nanoid;
+use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, SqlitePool};
 use tracing::{error, warn, info};
+
+/// Lightweight projection used by list queries.
+///
+/// Deliberately excludes large blob columns (e.g. `result_data` / `result_json`)
+/// so that listing shares does not fetch them on every read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedResultSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
 
 /// Error type for shared results store operations
 #[derive(Debug)]
@@ -39,14 +52,16 @@ impl SharedResultsStore {
 
     /// Create a new shared result
     pub async fn create(&self, mut shared: SharedResult) -> Result<SharedResult, SharedResultsStoreError> {
+        validate_created_by(&shared.created_by)?;
+
         let now = Utc::now();
         
         let query = r#"
             INSERT INTO shared_results (
                 id, share_id, result_data, metadata, created_at, expires_at,
-                access_count, created_by, updated_at
+                access_count, created_by, revocation_token_hash, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#;
 
         sqlx::query(query)
@@ -58,6 +73,7 @@ impl SharedResultsStore {
             .bind(shared.expires_at.to_rfc3339())
             .bind(shared.access_count)
             .bind(&shared.created_by)
+            .bind(&shared.revocation_token_hash)
             .bind(now.to_rfc3339())
             .execute(&self.pool)
             .await
@@ -74,9 +90,9 @@ impl SharedResultsStore {
     pub async fn get_by_share_id(&self, share_id: &str) -> Result<SharedResult, SharedResultsStoreError> {
         let query = r#"
             SELECT id, share_id, result_data, metadata, created_at, expires_at,
-                   access_count, created_by, updated_at
+                   access_count, created_by, revocation_token_hash, updated_at
             FROM shared_results
-            WHERE share_id = ?
+            WHERE share_id = ? AND is_active = 1
         "#;
 
         let row = sqlx::query(query)
@@ -104,7 +120,7 @@ impl SharedResultsStore {
         let query = r#"
             UPDATE shared_results
             SET access_count = access_count + 1, updated_at = ?
-            WHERE share_id = ?
+            WHERE share_id = ? AND is_active = 1
         "#;
 
         sqlx::query(query)
@@ -124,7 +140,7 @@ impl SharedResultsStore {
     pub async fn exists(&self, share_id: &str) -> Result<bool, SharedResultsStoreError> {
         let query = r#"
             SELECT 1 FROM shared_results
-            WHERE share_id = ? AND expires_at > ?
+            WHERE share_id = ? AND is_active = 1 AND expires_at > ?
         "#;
 
         let exists = sqlx::query(query)
@@ -145,7 +161,7 @@ impl SharedResultsStore {
     pub async fn get_expiry(&self, share_id: &str) -> Result<Option<chrono::DateTime<Utc>>, SharedResultsStoreError> {
         let query = r#"
             SELECT expires_at FROM shared_results
-            WHERE share_id = ?
+            WHERE share_id = ? AND is_active = 1
         "#;
 
         let row = sqlx::query(query)
@@ -171,20 +187,35 @@ impl SharedResultsStore {
         }
     }
 
-    /// Delete an expired shared result
-    pub async fn delete(&self, share_id: &str) -> Result<(), SharedResultsStoreError> {
-        let query = "DELETE FROM shared_results WHERE share_id = ?";
-
-        sqlx::query(query)
+    /// Revoke a shared result using the one-time token returned at creation.
+    pub async fn revoke(
+        &self,
+        share_id: &str,
+        revocation_token: &str,
+    ) -> Result<(), SharedResultsStoreError> {
+        let token_hash = hex::encode(Sha256::digest(revocation_token.as_bytes()));
+        let result = sqlx::query(
+            r#"
+            UPDATE shared_results
+            SET is_active = 0, updated_at = ?
+            WHERE share_id = ? AND revocation_token_hash = ? AND is_active = 1
+            "#,
+        )
+            .bind(Utc::now().to_rfc3339())
             .bind(share_id)
+            .bind(token_hash)
             .execute(&self.pool)
             .await
             .map_err(|e| {
-                error!("Failed to delete shared result: {}", e);
+                error!("Failed to revoke shared result: {}", e);
                 SharedResultsStoreError::DatabaseError(e.to_string())
             })?;
 
-        info!("Deleted shared result: {}", share_id);
+        if result.rows_affected() == 0 {
+            return Err(SharedResultsStoreError::NotFound);
+        }
+
+        info!("Revoked shared result: {}", share_id);
         Ok(())
     }
 
@@ -210,22 +241,17 @@ impl SharedResultsStore {
     }
 
     /// Get all shares created by a user (pagination support)
+    ///
+    /// Returns lightweight summaries; the large result blob is never fetched.
     pub async fn get_by_creator(
         &self,
         created_by: &str,
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<SharedResult>, SharedResultsStoreError> {
-        let query = r#"
-            SELECT id, share_id, result_data, metadata, created_at, expires_at,
-                   access_count, created_by, updated_at
-            FROM shared_results
-            WHERE created_by = ?
-            ORDER BY created_at DESC
-            LIMIT ? OFFSET ?
-        "#;
+    ) -> Result<Vec<SharedResultSummary>, SharedResultsStoreError> {
+        validate_created_by(created_by)?;
 
-        let rows = sqlx::query(query)
+        let rows = sqlx::query(LIST_BY_CREATOR_QUERY)
             .bind(created_by)
             .bind(limit)
             .bind(offset)
@@ -236,7 +262,53 @@ impl SharedResultsStore {
                 SharedResultsStoreError::DatabaseError(e.to_string())
             })?;
 
-        rows.into_iter().map(|row| self.row_to_shared_result(row)).collect()
+        rows.into_iter().map(|row| self.row_to_summary(row)).collect()
+    }
+
+    /// List shares (metadata only) without fetching result blobs.
+    pub async fn list(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SharedResultSummary>, SharedResultsStoreError> {
+        let rows = sqlx::query(LIST_QUERY)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                error!("Failed to list shares: {}", e);
+                SharedResultsStoreError::DatabaseError(e.to_string())
+            })?;
+
+        rows.into_iter().map(|row| self.row_to_summary(row)).collect()
+    }
+
+    /// Helper to convert a list-query row into a lightweight summary.
+    fn row_to_summary(&self, row: sqlx::sqlite::SqliteRow) -> Result<SharedResultSummary, SharedResultsStoreError> {
+        let created_at_str: String = row.get("created_at");
+        let expires_at_str: String = row.get("expires_at");
+
+        let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|e| {
+                error!("Failed to parse created_at: {}", e);
+                SharedResultsStoreError::DatabaseError(e.to_string())
+            })?;
+
+        let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_at_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|e| {
+                error!("Failed to parse expires_at: {}", e);
+                SharedResultsStoreError::DatabaseError(e.to_string())
+            })?;
+
+        Ok(SharedResultSummary {
+            id: row.get("id"),
+            title: row.get("title"),
+            created_at,
+            expires_at,
+        })
     }
 
     /// Helper to convert database row to SharedResult
@@ -267,6 +339,7 @@ impl SharedResultsStore {
             expires_at,
             access_count: row.get("access_count"),
             created_by: row.get("created_by"),
+            revocation_token_hash: row.get("revocation_token_hash"),
             updated_at: {
                 let updated_at_str: String = row.get("updated_at");
                 chrono::DateTime::parse_from_rfc3339(&updated_at_str)
@@ -278,6 +351,47 @@ impl SharedResultsStore {
             },
         })
     }
+}
+
+/// Explicit projection for list queries: metadata only, no blob columns.
+const LIST_QUERY: &str = r#"
+    SELECT id, title, created_at, expires_at
+    FROM shared_results
+    ORDER BY created_at DESC
+    LIMIT ? OFFSET ?
+"#;
+
+/// Explicit projection for creator-scoped list queries: metadata only, no blob columns.
+const LIST_BY_CREATOR_QUERY: &str = r#"
+    SELECT id, title, created_at, expires_at
+    FROM shared_results
+    WHERE created_by = ?
+    ORDER BY created_at DESC
+    LIMIT ? OFFSET ?
+"#;
+
+/// Maximum allowed length (in bytes) for the `created_by` field
+const MAX_CREATED_BY_BYTES: usize = 256;
+
+/// Validate the `created_by` value before it is bound into SQLite.
+///
+/// Rejects values longer than 256 bytes and values containing
+/// non-printable UTF-8 characters.
+fn validate_created_by(value: &str) -> Result<(), SharedResultsStoreError> {
+    if value.len() > MAX_CREATED_BY_BYTES {
+        return Err(SharedResultsStoreError::InvalidRequest(format!(
+            "created_by exceeds maximum length of {} bytes",
+            MAX_CREATED_BY_BYTES
+        )));
+    }
+
+    if value.chars().any(|c| !c.is_ascii_graphic() && c != ' ') {
+        return Err(SharedResultsStoreError::InvalidRequest(
+            "created_by contains non-printable characters".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// Generate a unique share ID
@@ -294,5 +408,100 @@ mod tests {
         let id = generate_share_id();
         assert_eq!(id.len(), 12);
         assert!(id.chars().all(|c| c.is_alphanumeric()));
+    }
+
+    #[test]
+    fn test_validate_created_by_accepts_max_length() {
+        let value = "a".repeat(MAX_CREATED_BY_BYTES);
+        assert!(validate_created_by(&value).is_ok());
+    }
+
+    #[test]
+    fn test_validate_created_by_rejects_too_long() {
+        let value = "a".repeat(MAX_CREATED_BY_BYTES + 1);
+        assert!(matches!(
+            validate_created_by(&value),
+            Err(SharedResultsStoreError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn test_validate_created_by_rejects_non_printable() {
+        assert!(matches!(
+            validate_created_by("user\nname"),
+            Err(SharedResultsStoreError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            validate_created_by("user\u{0000}name"),
+            Err(SharedResultsStoreError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            validate_created_by("user\u{0007}"),
+            Err(SharedResultsStoreError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn test_validate_created_by_accepts_printable() {
+        assert!(validate_created_by("user name-123").is_ok());
+        assert!(validate_created_by("").is_ok());
+    }
+
+    #[test]
+    fn test_list_queries_project_only_metadata_columns() {
+        for query in [LIST_QUERY, LIST_BY_CREATOR_QUERY] {
+            let projection = query
+                .split("FROM")
+                .next()
+                .expect("query has a projection")
+                .trim()
+                .trim_start_matches("SELECT")
+                .trim();
+            let columns: Vec<&str> = projection.split(',').map(|c| c.trim()).collect();
+            assert_eq!(columns, vec!["id", "title", "created_at", "expires_at"]);
+            assert!(!query.contains("result_data"));
+            assert!(!query.contains("result_json"));
+            assert!(!query.contains('*'));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_query_plan_has_no_blob_column() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE shared_results (
+                id TEXT PRIMARY KEY,
+                share_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                result_data BLOB,
+                metadata TEXT,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                access_count INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let plan_rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", LIST_QUERY))
+            .bind(10_i64)
+            .bind(0_i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+
+        let plan: String = plan_rows
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(!plan.contains("result_data"), "plan: {}", plan);
+        assert!(!plan.contains("result_json"), "plan: {}", plan);
     }
 }

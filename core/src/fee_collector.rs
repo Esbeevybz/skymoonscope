@@ -66,6 +66,67 @@ pub const DEFAULT_WRITE_MAX_BACKOFF: Duration = Duration::from_millis(500);
 pub const DEFAULT_DEAD_LETTER_CAPACITY: usize = 256;
 /// Default number of consecutive exhausted writes before an alarm is raised.
 pub const DEFAULT_ALARM_AFTER_CONSECUTIVE_FAILURES: u64 = 5;
+/// Environment variable controlling whether the raw `source_account` field is
+/// redacted (replaced with a stable hash) in fee-collector webhook payloads.
+///
+/// Defaults to `true` when unset or unparseable. Set to `false` only when
+/// webhook consumers explicitly require the raw account identifier.
+pub const ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT: &str = "WEBHOOK_REDACT_SOURCE_ACCOUNT";
+
+/// Read [`ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT`], defaulting to `true`.
+pub fn webhook_redact_source_account_from_env() -> bool {
+    std::env::var(ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT)
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
+        .unwrap_or(true)
+}
+
+/// Replace a raw `source_account` value with a stable, non-reversible hash.
+///
+/// The hash is deterministic for a given input so webhook consumers can still
+/// correlate events for the same account without ever seeing the raw address.
+pub fn redact_source_account(source_account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(source_account.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("redacted:{}", &hex[..16])
+}
+
+/// Build the webhook payload for a fee record, redacting `source_account`
+/// when `redact` is enabled.
+///
+/// Payload fields:
+/// - `ledger_sequence`, `collected_at`, `base_reserve`, `base_fee`,
+///   `max_fee`, `fee_charged`, `transaction_count`, `ledger_close_time`
+/// - `source_account`: the raw account when redaction is disabled, otherwise
+///   a stable `redacted:<hash>` value.
+pub fn build_fee_webhook_payload(
+    sample: &LedgerFeeSample,
+    source_account: Option<&str>,
+    redact: bool,
+) -> serde_json::Value {
+    let source_account = source_account.map(|account| {
+        if redact {
+            redact_source_account(account)
+        } else {
+            account.to_string()
+        }
+    });
+
+    serde_json::json!({
+        "ledger_sequence": sample.ledger_sequence,
+        "collected_at": sample.collected_at,
+        "base_reserve": sample.base_reserve,
+        "base_fee": sample.base_fee,
+        "max_fee": sample.max_fee,
+        "fee_charged": sample.fee_charged,
+        "transaction_count": sample.transaction_count,
+        "ledger_close_time": sample.ledger_close_time,
+        "source_account": source_account,
+    })
+}
 
 /// Tuning for the bounded retry + dead-letter behaviour around
 /// fee-record persistence.
@@ -85,7 +146,9 @@ pub struct FeeWritePolicy {
     pub backoff_multiplier: u32,
     /// Upper bound for the inter-attempt delay.
     pub max_backoff: Duration,
-    /// Maximum number of records retained in the dead-letter buffer.
+    /// Maximum number of records retained in the in-memory dead-letter buffer.
+    /// Records that overflow the buffer are persisted to the durable
+    /// `dead_letter_fee_records` table rather than being discarded.
     pub dead_letter_capacity: usize,
     /// Consecutive exhausted writes that trigger a `sys_alarms` alert.
     /// `0` disables alerting.
@@ -202,6 +265,9 @@ pub struct FeeCollector {
     consecutive_store_failures: AtomicU64,
     /// Count of `sys_alarms` alerts raised by the dead-letter path.
     alarms_raised: AtomicU64,
+    /// Whether webhook payloads replace the raw `source_account` with a hash.
+    /// Controlled by [`ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT`] (default `true`).
+    webhook_redact_source_account: bool,
 }
 
 impl FeeCollector {
@@ -229,9 +295,32 @@ impl FeeCollector {
             dead_letters_dropped: AtomicU64::new(0),
             consecutive_store_failures: AtomicU64::new(0),
             alarms_raised: AtomicU64::new(0),
+            webhook_redact_source_account: webhook_redact_source_account_from_env(),
             metrics,
             leader_lock,
         }
+    }
+
+    /// Override whether webhook payloads redact `source_account`
+    /// (defaults to [`ENV_WEBHOOK_REDACT_SOURCE_ACCOUNT`], which is `true`).
+    pub fn with_webhook_redact_source_account(mut self, redact: bool) -> Self {
+        self.webhook_redact_source_account = redact;
+        self
+    }
+
+    /// Whether webhook payloads currently redact `source_account`.
+    pub fn webhook_redact_source_account(&self) -> bool {
+        self.webhook_redact_source_account
+    }
+
+    /// Build a fee webhook payload for `sample`, applying the configured
+    /// `source_account` redaction.
+    pub fn webhook_payload(
+        &self,
+        sample: &LedgerFeeSample,
+        source_account: Option<&str>,
+    ) -> serde_json::Value {
+        build_fee_webhook_payload(sample, source_account, self.webhook_redact_source_account)
     }
 
     /// Override the bounded-retry / dead-letter policy (defaults to
@@ -307,6 +396,11 @@ impl FeeCollector {
     /// Push a permanently-failed sample onto the bounded dead-letter
     /// buffer and raise a `sys_alarms` alert when the consecutive-failure
     /// threshold is crossed.
+    ///
+    /// Records that cannot stay in the bounded buffer — because it is full or
+    /// because its capacity is `0` — are written through to the durable
+    /// `dead_letter_fee_records` table (see [`FeeStore::insert_dead_letter_record`])
+    /// instead of being discarded, so no fee sample is lost permanently.
     async fn enqueue_dead_letter(
         &self,
         sample: &LedgerFeeSample,
@@ -321,18 +415,29 @@ impl FeeCollector {
         };
 
         let capacity = self.write_policy.dead_letter_capacity;
-        if capacity == 0 {
-            self.dead_letters_dropped.fetch_add(1, Ordering::Relaxed);
+        // Collect the records that must leave the bounded in-memory buffer so
+        // they can be persisted durably. The lock is released before any await.
+        let overflowed = if capacity == 0 {
+            vec![record]
         } else {
             let mut buffer = self
                 .dead_letters
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut overflowed = Vec::new();
             while buffer.len() >= capacity {
-                buffer.pop_front();
-                self.dead_letters_dropped.fetch_add(1, Ordering::Relaxed);
+                match buffer.pop_front() {
+                    Some(evicted) => overflowed.push(evicted),
+                    None => break,
+                }
             }
             buffer.push_back(record);
+            overflowed
+        };
+
+        for record in overflowed {
+            self.dead_letters_dropped.fetch_add(1, Ordering::Relaxed);
+            self.persist_dead_letter(&record).await;
         }
 
         let consecutive = self
@@ -344,6 +449,38 @@ impl FeeCollector {
         // worth of failures, so a sustained outage does not page per record.
         if threshold > 0 && (consecutive == threshold || consecutive % threshold == 0) {
             self.raise_fee_store_alarm(consecutive).await;
+        }
+    }
+
+    /// Write an overflowed dead-letter record through to the durable store so it
+    /// can be replayed later. Best-effort: if the store is also unavailable the
+    /// failure is logged, since there is no other durable place to put it.
+    async fn persist_dead_letter(&self, record: &DeadLetterRecord) {
+        match self
+            .store
+            .insert_dead_letter_record(
+                &record.sample,
+                record.attempts,
+                &record.last_error,
+                record.enqueued_at,
+                Utc::now(),
+            )
+            .await
+        {
+            Ok(id) => {
+                tracing::warn!(
+                    ledger = record.sample.ledger_sequence,
+                    dead_letter_id = id,
+                    "Dead-letter buffer full; persisted overflowed fee record for later replay"
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    ledger = record.sample.ledger_sequence,
+                    error = %e,
+                    "Failed to persist overflowed dead-letter fee record; record dropped"
+                );
+            }
         }
     }
 
@@ -459,6 +596,23 @@ impl FeeCollector {
                     break;
                 }
                 _ = interval.tick() => {
+                    match self.store.get_dead_letter_record_count().await {
+                        Ok(count) => self
+                            .metrics
+                            .dead_letter_fee_records_unprocessed
+                            .set(count),
+                        Err(error) => {
+                            tracing::error!(
+                                error = %error,
+                                "Failed to refresh unprocessed dead-letter fee record metric"
+                            );
+                            self.metrics
+                                .indexing_errors_total
+                                .with_label_values(&["fee_collector"])
+                                .inc();
+                        }
+                    }
+
                     if !self.leader_lock.try_acquire_or_renew().await {
                         tracing::debug!("not leader this cycle, skipping fee collection");
                         continue;
@@ -593,35 +747,7 @@ impl FeeCollector {
         }
 
         // Try the first healthy provider
-                let provider = &providers[0];
-
-        // Use the RPC fee statistics for real-time fee tracking.
-        if let Ok(fee_stats) = self.fetch_fee_stats(provider).await {
-            if let Some(p50) = fee_stats["p50"].as_str().and_then(|v| v.parse::<i64>().ok()) {
-                let p95 = fee_stats["p95"]
-                    .as_str()
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(p50);
-
-                let transaction_count = fee_stats["transactionCount"]
-                    .as_str()
-                    .and_then(|v| v.parse::<i32>().ok())
-                    .unwrap_or(0);
-
-                return Ok(LedgerFeeSample {
-                    ledger_sequence: sequence as i64,
-                    collected_at: Utc::now(),
-                    base_reserve: 0,
-                    base_fee: p50,
-                    max_fee: p95,
-                    fee_charged: 0,
-                    transaction_count,
-                    ledger_close_time: Utc::now(),
-                });
-            }
-        }
-
-        
+        let provider = &providers[0];
 
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -669,43 +795,35 @@ impl FeeCollector {
         Ok(sequence)
     }
 
-    /// Fetch detailed fee data for a specific ledger
-        /// Fetch real-time fee statistics from Stellar RPC.
-    async fn fetch_fee_stats(
+    /// Fetch detailed fee data for a specific ledger.
+    ///
+    /// `getLedgers` can legitimately return an empty `ledgers` array (for
+    /// example while the ledger is still closing, or when the RPC has a
+    /// shorter retention window). In that case fall back to `getTransactions`,
+    /// which returns a default sample when the ledger has no transactions
+    /// instead of propagating an empty-histogram error.
+    async fn fetch_ledger_fee_data(
         &self,
-        provider: &crate::rpc_provider::RpcProvider,
-    ) -> Result<serde_json::Value, FeeCollectorError> {
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "getFeeStats",
-            "params": null
-        });
-
-        let mut req = self.client.post(&provider.url).json(&body);
-
-        if let (Some(header), Some(value)) = (&provider.auth_header, &provider.auth_value) {
-            req = req.header(header.as_str(), value.as_str());
+        sequence: u64,
+    ) -> Result<LedgerFeeSample, FeeCollectorError> {
+        let providers = self.registry.healthy_providers().await;
+        if providers.is_empty() {
+            return Err(FeeCollectorError::NoHealthyProviders);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|e| FeeCollectorError::RpcRequestFailed(e.to_string()))?;
+        let provider = &providers[0];
 
-        if !response.status().is_success() {
-            return Err(FeeCollectorError::RpcRequestFailed(format!(
-                "HTTP {}",
-                response.status()
-            )));
+        match self.fetch_from_get_ledgers(provider, sequence).await {
+            Ok(sample) => Ok(sample),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    ledger = sequence,
+                    "getLedgers returned no usable fee data, falling back to getTransactions"
+                );
+                self.fetch_from_get_transactions(provider, sequence).await
+            }
         }
-
-        let json: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| FeeCollectorError::ParseError(e.to_string()))?;
-
-        Ok(json["result"]["inclusionFee"].clone())
     }
 
     /// Fetch fee data using getLedgers RPC method
@@ -805,7 +923,19 @@ impl FeeCollector {
             FeeCollectorError::ParseError("Missing transactions array".to_string())
         })?;
 
-        // Calculate fee statistics from transactions
+        Ok(Self::sample_from_transactions(sequence, transactions))
+    }
+
+    /// Build a fee sample from `getTransactions` results.
+    ///
+    /// An empty result is valid: it means the ledger closed without
+    /// transactions or the RPC returned an empty histogram. Use the protocol
+    /// base fee (100 stroops) as a safe default instead of panicking or
+    /// propagating an empty-data error.
+    fn sample_from_transactions(
+        sequence: u64,
+        transactions: &[serde_json::Value],
+    ) -> LedgerFeeSample {
         let mut total_fee_charged: i64 = 0;
         let mut max_fee: i64 = 0;
         let mut tx_count: i32 = 0;
@@ -823,10 +953,10 @@ impl FeeCollector {
         let avg_fee = if tx_count > 0 {
             total_fee_charged / tx_count as i64
         } else {
-            100 // Default base fee
+            100 // Protocol base fee
         };
 
-        Ok(LedgerFeeSample {
+        LedgerFeeSample {
             ledger_sequence: sequence as i64,
             collected_at: Utc::now(),
             base_reserve: 0, // Not available from this endpoint
@@ -835,7 +965,7 @@ impl FeeCollector {
             fee_charged: total_fee_charged,
             transaction_count: tx_count,
             ledger_close_time: Utc::now(),
-        })
+        }
     }
 
     /// Parse ledger sample from getLedgers response
@@ -932,6 +1062,77 @@ mod tests {
         assert_eq!(config.collection_interval_secs, 5);
         assert_eq!(config.batch_size, 10);
         assert_eq!(config.request_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn webhook_payload_redacts_source_account_by_default() {
+        let sample = sample(7);
+        let payload = build_fee_webhook_payload(&sample, Some("GRAWACCOUNT"), true);
+
+        let account = payload["source_account"].as_str().unwrap();
+        assert!(account.starts_with("redacted:"));
+        assert!(!account.contains("GRAWACCOUNT"));
+        assert_eq!(payload["ledger_sequence"], 7);
+    }
+
+    #[test]
+    fn webhook_payload_keeps_source_account_when_redaction_disabled() {
+        let sample = sample(8);
+        let payload = build_fee_webhook_payload(&sample, Some("GRAWACCOUNT"), false);
+
+        assert_eq!(payload["source_account"], "GRAWACCOUNT");
+    }
+
+    #[test]
+    fn redaction_is_stable_for_same_account() {
+        assert_eq!(
+            redact_source_account("GRAWACCOUNT"),
+            redact_source_account("GRAWACCOUNT")
+        );
+        assert_ne!(
+            redact_source_account("GRAWACCOUNT"),
+            redact_source_account("GOTHERACCOUNT")
+        );
+    }
+
+    #[test]
+    fn empty_fee_histogram_uses_protocol_base_fee() {
+        let sample = FeeCollector::sample_from_transactions(42, &[]);
+
+        assert_eq!(sample.ledger_sequence, 42);
+        assert_eq!(sample.base_fee, 100);
+        assert_eq!(sample.max_fee, 100);
+        assert_eq!(sample.fee_charged, 0);
+        assert_eq!(sample.transaction_count, 0);
+    }
+
+    #[test]
+    fn transaction_fees_are_aggregated() {
+        let transactions = vec![
+            serde_json::json!({ "feeCharged": "150" }),
+            serde_json::json!({ "feeCharged": "250" }),
+        ];
+
+        let sample = FeeCollector::sample_from_transactions(43, &transactions);
+
+        assert_eq!(sample.base_fee, 200);
+        assert_eq!(sample.max_fee, 250);
+        assert_eq!(sample.fee_charged, 400);
+        assert_eq!(sample.transaction_count, 2);
+    }
+
+    #[test]
+    fn malformed_transaction_fees_are_ignored() {
+        let transactions = vec![
+            serde_json::json!({ "feeCharged": "not-a-number" }),
+            serde_json::json!({}),
+        ];
+
+        let sample = FeeCollector::sample_from_transactions(44, &transactions);
+
+        assert_eq!(sample.base_fee, 100);
+        assert_eq!(sample.fee_charged, 0);
+        assert_eq!(sample.transaction_count, 0);
     }
 
     #[tokio::test]
@@ -1220,5 +1421,91 @@ mod tests {
         assert_eq!(collector.dead_letter_len(), 0);
         assert_eq!(collector.consecutive_store_failures(), 0);
         assert_eq!(collector.alarms_raised(), 0);
+    }
+
+    /// A store whose `ledger_fee_samples` table is missing (so sample writes
+    /// fail deterministically) but whose durable dead-letter table exists, so
+    /// overflowed records can still be persisted.
+    async fn dead_letter_only_store() -> Arc<FeeStore> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::query(
+            "CREATE TABLE dead_letter_fee_records (\
+                id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                ledger_sequence BIGINT NOT NULL, \
+                collected_at TIMESTAMP NOT NULL, \
+                base_reserve BIGINT NOT NULL, \
+                base_fee BIGINT NOT NULL, \
+                max_fee BIGINT NOT NULL, \
+                fee_charged BIGINT NOT NULL, \
+                transaction_count INTEGER NOT NULL, \
+                ledger_close_time TIMESTAMP NOT NULL, \
+                attempts INTEGER NOT NULL, \
+                last_error TEXT NOT NULL, \
+                enqueued_at TIMESTAMP NOT NULL, \
+                dropped_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP\
+            )",
+        )
+        .execute(&pool)
+        .await
+        .expect("create dead_letter_fee_records");
+        Arc::new(FeeStore::new(pool))
+    }
+
+    #[tokio::test]
+    async fn overflowed_dead_letters_are_persisted_not_dropped() {
+        let policy = FeeWritePolicy {
+            max_attempts: 1,
+            dead_letter_capacity: 1,
+            alarm_after_consecutive_failures: 0,
+            ..fast_policy()
+        };
+        let store = dead_letter_only_store().await;
+        let collector = collector_with(Arc::clone(&store), policy);
+
+        for ledger in [1, 2] {
+            let _ = collector.persist_sample_with_retry(&sample(ledger)).await;
+        }
+
+        // Ledger 1 overflowed the capacity-1 buffer and was evicted...
+        assert_eq!(collector.dead_letter_len(), 1);
+        assert_eq!(collector.dead_letter_snapshot()[0].sample.ledger_sequence, 2);
+        assert_eq!(collector.dead_letters_dropped(), 1);
+
+        // ...but it is durably persisted for replay instead of being discarded.
+        let persisted = store
+            .get_dead_letter_records(10)
+            .await
+            .expect("list persisted dead letters");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].ledger_sequence, 1);
+        assert_eq!(persisted[0].attempts, 1);
+        assert!(!persisted[0].last_error.is_empty());
+    }
+
+    #[tokio::test]
+    async fn zero_capacity_persists_every_dead_letter_durably() {
+        let policy = FeeWritePolicy {
+            max_attempts: 1,
+            dead_letter_capacity: 0,
+            alarm_after_consecutive_failures: 0,
+            ..fast_policy()
+        };
+        let store = dead_letter_only_store().await;
+        let collector = collector_with(Arc::clone(&store), policy);
+
+        let _ = collector.persist_sample_with_retry(&sample(7)).await;
+
+        assert_eq!(collector.dead_letter_len(), 0);
+        assert_eq!(collector.dead_letters_dropped(), 1);
+        let persisted = store
+            .get_dead_letter_records(10)
+            .await
+            .expect("list persisted dead letters");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].ledger_sequence, 7);
     }
 }

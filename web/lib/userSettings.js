@@ -14,13 +14,16 @@
  * preference and is migrated to the active network's profile on first load.
  */
 
-const SETTINGS_STORAGE_KEY = 'sky-moon-scope-user-settings';
+const SETTINGS_STORAGE_KEY = 'skymoonscope_user-settings';
 
 /**
  * Key under which a map of { [networkId]: { rpcUrl, indexerUrl } } lives.
  * Stored separately from the legacy key so old code keeps working unchanged.
  */
-const NETWORK_PROFILES_KEY = 'sky-moon-scope-network-profiles';
+const NETWORK_PROFILES_KEY = 'skymoonscope_network-profiles';
+
+const LEGACY_SETTINGS_STORAGE_KEY = 'sky-moon-scope-user-settings';
+const LEGACY_NETWORK_PROFILES_KEY = 'sky-moon-scope-network-profiles';
 
 /**
  * All supported NetworkIds.  Matches the union type in NetworkContext.tsx.
@@ -129,6 +132,28 @@ function resolveStorage(storage) {
   return null;
 }
 
+function migrateLegacyKeys(storage) {
+  const store = resolveStorage(storage);
+  if (!store) return;
+
+  const migrations = [
+    [LEGACY_SETTINGS_STORAGE_KEY, SETTINGS_STORAGE_KEY],
+    [LEGACY_NETWORK_PROFILES_KEY, NETWORK_PROFILES_KEY],
+  ];
+
+  migrations.forEach(([legacyKey, namespacedKey]) => {
+    try {
+      if (store.getItem(namespacedKey) === null) {
+        const legacyValue = store.getItem(legacyKey);
+        if (legacyValue !== null) store.setItem(namespacedKey, legacyValue);
+      }
+      store.removeItem(legacyKey);
+    } catch {
+      // Storage can be unavailable or reject writes; callers already handle this defensively.
+    }
+  });
+}
+
 /**
  * Read saved settings. Always returns a complete object, falling back to
  * defaults when storage is unavailable or the stored value is corrupt.
@@ -136,6 +161,7 @@ function resolveStorage(storage) {
 function loadSettings(storage) {
   const store = resolveStorage(storage);
   if (!store) return { ...DEFAULT_SETTINGS };
+  migrateLegacyKeys(store);
 
   try {
     const raw = store.getItem(SETTINGS_STORAGE_KEY);
@@ -151,6 +177,7 @@ function saveSettings(settings, storage) {
   const normalized = normalizeSettings(settings);
   const store = resolveStorage(storage);
   if (!store) return normalized;
+  migrateLegacyKeys(store);
 
   try {
     store.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
@@ -164,6 +191,7 @@ function saveSettings(settings, storage) {
 function clearSettings(storage) {
   const store = resolveStorage(storage);
   if (store) {
+    migrateLegacyKeys(store);
     try {
       store.removeItem(SETTINGS_STORAGE_KEY);
     } catch (error) {
@@ -234,6 +262,7 @@ function validateProfile(raw) {
 function readRawProfiles(storage) {
   const store = resolveStorage(storage);
   if (!store) return {};
+  migrateLegacyKeys(store);
   try {
     const raw = store.getItem(NETWORK_PROFILES_KEY);
     if (!raw) return {};
@@ -429,6 +458,8 @@ function resolveNetworkIndexerUrl(networkId, builtInIndexerUrl, storage) {
 module.exports = {
   SETTINGS_STORAGE_KEY,
   NETWORK_PROFILES_KEY,
+  LEGACY_SETTINGS_STORAGE_KEY,
+  LEGACY_NETWORK_PROFILES_KEY,
   SUPPORTED_NETWORK_IDS,
   DEFAULT_SETTINGS,
   MIN_TIMEOUT_MS,

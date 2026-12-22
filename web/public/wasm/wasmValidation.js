@@ -432,7 +432,7 @@
   } else if (bytes.length < 8) {
     errors.push('File is too small to be a WASM module (needs at least 8 bytes)');
   } else if (!hasWasmMagic(bytes)) {
-    errors.push('Missing WASM magic number (\\0asm) — file is not WebAssembly bytecode');
+    errors.push('File is not a valid WebAssembly binary.');
   }
 
   if (maxBytes !== null && bytes.length > maxBytes) {

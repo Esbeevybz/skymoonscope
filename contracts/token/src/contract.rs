@@ -6,7 +6,7 @@ use crate::balance::{
 };
 use crate::metadata::{read_decimal, read_name, read_symbol, write_metadata};
 use emergency_guard::{EmergencyGuard, GuardError, PauseType};
-use soroban_sdk::{contract, contractimpl, contracttype, vec, Address, Env, String, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, vec, Address, Env, String, Vec};
 
 fn require_not_paused(e: &Env, operation: u32) {
     if EmergencyGuard::is_paused(e.clone(), operation) {
@@ -16,7 +16,7 @@ fn require_not_paused(e: &Env, operation: u32) {
 
 pub trait TokenTrait {
     fn initialize(e: Env, admin: Address, decimal: u32, name: String, symbol: String, max_supply: i128);
-    fn mint(e: Env, to: Address, amount: i128);
+    fn mint(e: Env, to: Address, amount: i128) -> Result<(), Error>;
     fn set_admin(e: Env, new_admin: Address);
     fn guard_pause(e: Env, admin: Address, operation: u32, paused: bool) -> Result<(), GuardError>;
     fn emergency_pause(e: Env, approvers: Vec<Address>) -> Result<(), GuardError>;
@@ -48,6 +48,13 @@ pub trait TokenTrait {
     fn symbol(e: Env) -> String;
 }
 
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    InvalidAmount = 1,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct BurnEvent {
@@ -74,7 +81,10 @@ impl TokenTrait for Token {
         write_max_supply(&e, max_supply);
     }
 
-    fn mint(e: Env, to: Address, amount: i128) {
+    fn mint(e: Env, to: Address, amount: i128) -> Result<(), Error> {
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
         require_not_paused(&e, PauseType::MINT);
         let admin = read_administrator(&e);
         admin.require_auth();
@@ -88,6 +98,7 @@ impl TokenTrait for Token {
 
         receive_balance(&e, to, amount);
         write_total_supply(&e, supply + amount);
+        Ok(())
     }
 
     fn set_admin(e: Env, new_admin: Address) {
@@ -193,7 +204,6 @@ impl TokenTrait for Token {
                 amount,
             },
         );
-        spend_balance(&e, from.clone(), amount);
         write_total_supply(&e, read_total_supply(&e) - amount);
     }
 
@@ -213,8 +223,6 @@ impl TokenTrait for Token {
                 amount,
             },
         );
-        spend_allowance(&e, from.clone(), spender.clone(), amount);
-        spend_balance(&e, from.clone(), amount);
         write_total_supply(&e, read_total_supply(&e) - amount);
     }
 

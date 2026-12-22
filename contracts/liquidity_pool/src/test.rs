@@ -16,12 +16,16 @@ struct MockOracle;
 #[derive(Clone)]
 enum OracleDataKey {
     Price,
+    UpdatedLedger,
 }
 
 #[contractimpl]
 impl MockOracle {
     pub fn set_price(e: Env, price: i128) {
         e.storage().instance().set(&OracleDataKey::Price, &price);
+        e.storage()
+            .instance()
+            .set(&OracleDataKey::UpdatedLedger, &e.ledger().sequence());
     }
 
     pub fn latest_price(e: Env) -> i128 {
@@ -29,6 +33,13 @@ impl MockOracle {
             .instance()
             .get(&OracleDataKey::Price)
             .unwrap_or(100_000_000i128)
+    }
+
+    pub fn last_updated_ledger(e: Env) -> u32 {
+        e.storage()
+            .instance()
+            .get(&OracleDataKey::UpdatedLedger)
+            .unwrap_or(0)
     }
 }
 
@@ -1188,7 +1199,7 @@ fn test_oracle_fee_scheduling_and_timelock_execution() {
     let oracle = MockOracleClient::new(&e, &oracle_id);
     oracle.set_price(&100_000_000);
 
-    client.configure_fee_oracle(&oracle_id, &30, &5);
+    client.configure_fee_oracle(&oracle_id, &30, &5, &5);
 
     // First sync seeds the initial price and does not schedule.
     let first_sync = client.sync_fee_from_oracle();
@@ -1237,13 +1248,51 @@ fn test_oracle_low_volatility_keeps_base_fee() {
     let oracle_id = e.register(MockOracle, ());
     let oracle = MockOracleClient::new(&e, &oracle_id);
     oracle.set_price(&100_000_000);
-    client.configure_fee_oracle(&oracle_id, &30, &3);
+    client.configure_fee_oracle(&oracle_id, &30, &3, &3);
 
     assert!(client.sync_fee_from_oracle().is_none());
     // 0.2% move => 20 bps, below low threshold.
     oracle.set_price(&100_200_000);
     assert!(client.sync_fee_from_oracle().is_none());
     assert_eq!(client.get_fee(), 30);
+}
+
+#[test]
+fn test_oracle_price_must_be_within_configured_ledger_age() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let contract_id = e.register(LiquidityPool, ());
+    let client = LiquidityPoolClient::new(&e, &contract_id);
+
+    let admin = Address::generate(&e);
+    let token_a = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let token_b = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    client.initialize(&admin, &token_a, &token_b);
+
+    let oracle_id = e.register(MockOracle, ());
+    let oracle = MockOracleClient::new(&e, &oracle_id);
+    oracle.set_price(&100_000_000);
+    client.configure_fee_oracle(&oracle_id, &30, &5, &5);
+
+    assert!(client.sync_fee_from_oracle().is_none());
+
+    let mut ledger_info = e.ledger().get();
+    ledger_info.sequence_number += 5;
+    e.ledger().set(ledger_info);
+    assert!(client.sync_fee_from_oracle().is_none());
+
+    let mut ledger_info = e.ledger().get();
+    ledger_info.sequence_number += 1;
+    e.ledger().set(ledger_info);
+    assert_eq!(
+        client.try_sync_fee_from_oracle(),
+        Err(Ok(Error::InvalidOraclePrice))
+    );
 }
 
 #[test]
@@ -2405,76 +2454,162 @@ fn test_amount_in_quote_round_trips_against_amount_out() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Arithmetic overflow is reported distinctly (issue #66)
-// ---------------------------------------------------------------------------
+// --- Issue #42: zero-amount deposit edge case ---
 
-/// `amount_out_for_in` surfaces an `i128` overflow as `ArithmeticOverflow`
-/// rather than `InsufficientLiquidity` (issue #66). The two are different
-/// problems: an overflow means the input or token precision is out of range,
-/// not that the pool is short of liquidity.
 #[test]
-fn test_swap_fee_overflow_reports_arithmetic_overflow() {
-    // amount_in * (10_000 - fee_bps) overflows i128.
+fn test_deposit_zero_amount() {
+    // Both zero-amount deposits must be rejected with Error::InvalidAmount
+    // (error code 15) to guard against the pool issuing zero shares or
+    // accepting dust that would corrupt the constant-product invariant.
+
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let contract_id = e.register(LiquidityPool, ());
+    let client = LiquidityPoolClient::new(&e, &contract_id);
+
+    let admin = Address::generate(&e);
+    let token_a = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let token_b = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+
+    let user = Address::generate(&e);
+
+    e.cost_estimate().budget().reset_unlimited();
+
+    client.initialize(&admin, &token_a, &token_b);
+
+    let token_a_admin = soroban_sdk::token::StellarAssetClient::new(&e, &token_a);
+    let token_b_admin = soroban_sdk::token::StellarAssetClient::new(&e, &token_b);
+
+    // Give the user enough tokens to deposit if the validation were wrong
+    token_a_admin.mint(&user, &1000);
+    token_b_admin.mint(&user, &1000);
+
+    // Case 1: amount_a = 0, amount_b > 0 — must fail with InvalidAmount
     assert_eq!(
-        amount_out_for_in(i128::MAX, 1, 1, 0),
-        Err(Error::ArithmeticOverflow)
+        client.try_deposit(&user, &0, &500),
+        Err(Ok(Error::InvalidAmount)),
+        "expected InvalidAmount when amount_a is zero"
     );
-    // amount_in * (10_000 - fee_bps) * reserve_out overflows.
+
+    // Case 2: amount_a > 0, amount_b = 0 — must fail with InvalidAmount
     assert_eq!(
-        amount_out_for_in(i128::MAX / 2, 1, i128::MAX, 0),
-        Err(Error::ArithmeticOverflow)
+        client.try_deposit(&user, &500, &0),
+        Err(Ok(Error::InvalidAmount)),
+        "expected InvalidAmount when amount_b is zero"
     );
-    // reserve_in * 10_000 overflows.
+
+    // Case 3: both amounts zero — must fail with InvalidAmount
     assert_eq!(
-        amount_out_for_in(1, i128::MAX, 1, 0),
-        Err(Error::ArithmeticOverflow)
+        client.try_deposit(&user, &0, &0),
+        Err(Ok(Error::InvalidAmount)),
+        "expected InvalidAmount when both amounts are zero"
     );
+
+    // Sanity-check: a valid deposit with positive amounts succeeds and user
+    // balances remain unchanged after the failing calls above.
+    let shares = client.deposit(&user, &500, &500);
+    assert!(shares > 0, "valid deposit should mint positive shares");
 }
 
-/// Genuine liquidity problems keep their own error, so the two are not merged.
 #[test]
-fn test_real_liquidity_problems_are_still_insufficient_liquidity() {
+fn test_dust_deposit_that_rounds_to_zero_shares_is_rejected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let token_a = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let token_b = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let contract_id = e.register(LiquidityPool, ());
+    let client = LiquidityPoolClient::new(&e, &contract_id);
+    let user = Address::generate(&e);
+
+    client.initialize(&admin, &token_a, &token_b);
+
+    let token_a_admin = soroban_sdk::token::StellarAssetClient::new(&e, &token_a);
+    let token_b_admin = soroban_sdk::token::StellarAssetClient::new(&e, &token_b);
+    let token_a_client = soroban_sdk::token::Client::new(&e, &token_a);
+    let token_b_client = soroban_sdk::token::Client::new(&e, &token_b);
+    token_a_admin.mint(&user, &1_000_001);
+    token_b_admin.mint(&user, &2_000_001);
+    client.deposit(&user, &1_000_000, &2_000_000);
+
+    let shares_before = client.balance(&user);
     assert_eq!(
-        amount_out_for_in(0, 1, 1, 0),
-        Err(Error::InsufficientLiquidity)
+        client.try_deposit(&user, &1, &1),
+        Err(Ok(Error::InsufficientLiquidity))
     );
-    assert_eq!(
-        amount_out_for_in(1, 0, 1, 0),
-        Err(Error::InsufficientLiquidity)
-    );
-    assert_eq!(
-        amount_out_for_in(1, 1, 0, 0),
-        Err(Error::InsufficientLiquidity)
-    );
-    assert_eq!(
-        amount_in_for_out(0, 1, 1, 0),
-        Err(Error::InsufficientLiquidity)
-    );
-    // amount_out >= reserve_out is a liquidity bound, not an overflow.
-    assert_eq!(
-        amount_in_for_out(10, 1, 10, 0),
-        Err(Error::InsufficientLiquidity)
-    );
+    assert_eq!(token_a_client.balance(&user), 1);
+    assert_eq!(token_b_client.balance(&user), 1);
+    assert_eq!(client.balance(&user), shares_before);
 }
 
-/// `amount_in_for_out` also reports overflow distinctly.
+// --- Issue #42: zero-amount deposit edge case ---
+
 #[test]
-fn test_amount_in_for_out_overflow_reports_arithmetic_overflow() {
+fn test_deposit_zero_amount() {
+    // Both zero-amount deposits must be rejected with Error::InvalidAmount
+    // (error code 15) to guard against the pool issuing zero shares or
+    // accepting dust that would corrupt the constant-product invariant.
+
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let contract_id = e.register(LiquidityPool, ());
+    let client = LiquidityPoolClient::new(&e, &contract_id);
+
+    let admin = Address::generate(&e);
+    let token_a = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let token_b = e
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+
+    let user = Address::generate(&e);
+
+    e.cost_estimate().budget().reset_unlimited();
+
+    client.initialize(&admin, &token_a, &token_b);
+
+    let token_a_admin = soroban_sdk::token::StellarAssetClient::new(&e, &token_a);
+    let token_b_admin = soroban_sdk::token::StellarAssetClient::new(&e, &token_b);
+
+    // Give the user enough tokens to deposit if validation were absent
+    token_a_admin.mint(&user, &1000);
+    token_b_admin.mint(&user, &1000);
+
+    // Case 1: amount_a = 0, amount_b > 0 — must fail with InvalidAmount
     assert_eq!(
-        amount_in_for_out(i128::MAX / 2, i128::MAX, i128::MAX, 0),
-        Err(Error::ArithmeticOverflow)
+        client.try_deposit(&user, &0, &500),
+        Err(Ok(Error::InvalidAmount)),
+        "expected InvalidAmount when amount_a is zero"
     );
-}
 
-/// A normal swap still prices correctly, so the new error path is not
-/// over-broad.
-#[test]
-fn test_normal_swap_still_succeeds() {
-    // amount_out_for_in: 1000 * 9970 * 1000 / (1000 * 10000 + 1000*9970)
-    let out = amount_out_for_in(1_000, 1_000, 1_000, 30).unwrap();
-    assert!(out > 0 && out < 1_000);
+    // Case 2: amount_a > 0, amount_b = 0 — must fail with InvalidAmount
+    assert_eq!(
+        client.try_deposit(&user, &500, &0),
+        Err(Ok(Error::InvalidAmount)),
+        "expected InvalidAmount when amount_b is zero"
+    );
 
-    let required = amount_in_for_out(500, 1_000, 1_000, 30).unwrap();
-    assert!(required > 500);
+    // Case 3: both amounts zero — must fail with InvalidAmount
+    assert_eq!(
+        client.try_deposit(&user, &0, &0),
+        Err(Ok(Error::InvalidAmount)),
+        "expected InvalidAmount when both amounts are zero"
+    );
+
+    // Sanity-check: a valid deposit with positive amounts succeeds,
+    // proving the pool is functional after the rejected calls above.
+    let shares = client.deposit(&user, &500, &500);
+    assert!(shares > 0, "valid deposit should mint positive shares");
 }

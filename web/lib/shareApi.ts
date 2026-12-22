@@ -8,6 +8,7 @@ export interface ShareResponse {
   share_id: string;
   share_url: string;
   expires_at: string;
+  revocation_token: string;
 }
 
 export interface ViewShareResponse {
@@ -29,7 +30,7 @@ export class ShareApi {
    */
   static async createShare(
     result: any,
-    ttlDays: number = 30,
+    ttlDays: number = 7,
     isPublic: boolean = true
   ): Promise<ShareResponse> {
     const response = await fetch(apiUrl('/api/shares'), {
@@ -87,11 +88,14 @@ export class ShareApi {
   }
 
   /**
-   * Delete a shared result
+   * Revoke a shared result with the one-time token returned at creation.
    */
-  static async deleteShare(shareId: string): Promise<void> {
+  static async deleteShare(shareId: string, revocationToken: string): Promise<void> {
     const response = await fetch(apiUrl(`/api/shares/${shareId}`), {
       method: 'DELETE',
+      headers: {
+        'X-Share-Revocation-Token': revocationToken,
+      },
     });
 
     if (!response.ok) {

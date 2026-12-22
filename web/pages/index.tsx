@@ -60,7 +60,7 @@ function HomeContent() {
         <HeaderNav tab={tab} setTab={setTab} />
 
         <div style={{ minHeight: '100vh', backgroundColor: '#0f1117' }}>
-          <header className="sticky top-0 z-[100] flex flex-col gap-4 border-b border-[#30363d] bg-[#1a1f26] px-6 py-6 sm:flex-row sm:items-center sm:justify-between sm:px-10 lg:pl-[140px] lg:pr-[125px]">
+          <header className="sticky top-0 z-[100] flex flex-col gap-4 border-b border-[#30363d] bg-[#1a1f26] px-6 py-6 sm:flex-row sm:items-center sm:justify-between sm:px-10 lg:ps-[140px] lg:pe-[125px]">
             <div className="max-w-[1200px]">
               <h1 style={{ margin: '0 0 12px 0', fontSize: '28px', fontWeight: '700', color: '#00d9ff', letterSpacing: '0.5px' }}>
                 SkyMoonScope
@@ -95,6 +95,7 @@ function HomeContent() {
           <Toast
             message={toastNotification.message}
             type={toastNotification.type}
+            count={toastNotification.count}
             onClose={() => setToastNotification(null)}
           />
         )}

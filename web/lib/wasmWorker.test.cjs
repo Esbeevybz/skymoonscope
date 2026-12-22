@@ -161,14 +161,13 @@ test('worker: returns a decode report for a valid module', () => {
   );
 });
 
-test('worker: reports invalid bytecode as an unsuccessful result, not a crash', () => {
+test('worker: rejects non-WASM input with a clear format error', () => {
   const worker = bootWorker();
   worker.send({ id: 'job-2', type: 'validate', buffer: Buffer.from('not wasm at all') });
 
   const message = worker.posted[0];
-  assert.equal(message.type, 'result');
-  assert.equal(message.report.valid, false);
-  assert.ok(message.report.errors.length > 0);
+  assert.equal(message.type, 'error');
+  assert.equal(message.message, 'File is not a valid WebAssembly binary.');
 });
 
 test('worker: honours the maxBytes limit passed by the caller', () => {

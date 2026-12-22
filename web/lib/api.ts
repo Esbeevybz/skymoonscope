@@ -2,6 +2,7 @@
 
 import type { AnalyzeResponse } from './sorobantypes';
 import { loadSettings, resolveEndpoint } from './userSettings';
+import { useQuery } from '@tanstack/react-query';
 import React, { useCallback, useState } from 'react';
 import { useDropzone, FileRejection } from 'react-dropzone';
 import { parseWasmError } from '../lib/errorHandling';
@@ -58,8 +59,60 @@ export function apiUrl(path: string, params?: ApiRequestOptions['params']): stri
         url.searchParams.set(key, String(value));
       }
     });
+  }
 
   return url.toString();
+}
+
+// ─── Cached profile fetching ──────────────────────────────────────────────────
+
+/** Stale time (ms) for cached profile responses — 60 seconds. */
+export const PROFILE_STALE_TIME = 60_000;
+
+/**
+ * Shared React Query key for a profile. Keyed by the contract/profile
+ * identifier so repeated mounts and tab switches reuse the same cache entry.
+ */
+export function profileQueryKey(contractId: string) {
+  return ['profile', contractId] as const;
+}
+
+/**
+ * Fetch a profile JSON payload. Exported so it can be used both by the
+ * `useProfileQuery` hook and by imperative callers (e.g. prefetching).
+ */
+export async function fetchProfile(contractId: string, token?: string): Promise<unknown> {
+  const response = await fetch(apiUrl(`/profile/${encodeURIComponent(contractId)}`), {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(`Failed to fetch profile: ${response.status}`);
+  }
+
+  return response.json();
+}
+
+/**
+ * React Query hook for the Nutrition Label profile.
+ *
+ * Uses a 60-second stale time and a shared query key so that switching tabs
+ * and returning within the stale window serves the cached response without
+ * issuing a duplicate network request.
+ */
+export function useProfileQuery(contractId: string | null | undefined, token?: string) {
+  return useQuery({
+    queryKey: profileQueryKey(contractId ?? ''),
+    queryFn: () => fetchProfile(contractId as string, token),
+    enabled: Boolean(contractId),
+    staleTime: PROFILE_STALE_TIME,
+    gcTime: 5 * 60_000,
+  });
+}
 interface ErrorDetails {
   title: string;
   message: string;
@@ -498,12 +551,29 @@ export const analyzeService = {
   analyze(req: AnalyzeRequest, token?: string): Promise<AnalyzeResponse> {
     return simulationQueueManager.enqueue(() =>
       apiClient.post<AnalyzeResponse>('/analyze', req, { token }),
+    token === undefined ? { type: 'analyze', payload: req } : undefined,
     );
   },
 
   analyzeWasm(req: AnalyzeWasmRequest, token?: string): Promise<AnalyzeResponse> {
+    return simulationQueueManager.enqueue(() =>
       apiClient.post<AnalyzeResponse>('/analyze/wasm', req, { token }),
+    );
+  },
 };
+
+simulationQueueManager.registerRestoreHandler('analyze', (payload) => {
+  if (
+    typeof payload !== 'object' ||
+    payload === null ||
+    Array.isArray(payload) ||
+    !('contract_id' in payload) ||
+    !('function_name' in payload)
+  ) {
+    throw new Error('Stored analysis request is invalid');
+  }
+  return apiClient.post<AnalyzeResponse>('/analyze', payload);
+});
 
         {/* SUCCESS STATE */}
         {uploadState === 'success' && droppedFile && (

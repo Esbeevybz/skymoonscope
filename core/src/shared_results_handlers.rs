@@ -1,9 +1,11 @@
 use axum::{
     extract::{Extension, Json, Path},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
+use rand::RngCore;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tracing::{error, warn};
 
@@ -39,6 +41,10 @@ pub async fn create_share(
 
     // Generate share ID
     let share_id = generate_share_id();
+    let mut revocation_token_bytes = [0_u8; 32];
+    rand::thread_rng().fill_bytes(&mut revocation_token_bytes);
+    let revocation_token = hex::encode(revocation_token_bytes);
+    let revocation_token_hash = hex::encode(Sha256::digest(revocation_token.as_bytes()));
 
     // Create SharedResult
     let result_json = serde_json::to_string(&payload.result).unwrap_or_default();
@@ -47,13 +53,14 @@ pub async fn create_share(
     });
     let metadata_json = serde_json::to_string(&metadata).ok();
 
-    let shared = SharedResult::new(
+    let mut shared = SharedResult::new(
         share_id.clone(),
         result_json,
         metadata_json,
         payload.ttl_days,
         None, // TODO: Get from auth context
     );
+    shared.revocation_token_hash = Some(revocation_token_hash);
 
     // Store in database
     match state.store.create(shared).await {
@@ -62,6 +69,7 @@ pub async fn create_share(
                 stored.share_id,
                 &state.base_url,
                 stored.expires_at,
+                revocation_token,
             );
             (StatusCode::CREATED, Json(response)).into_response()
         }
@@ -193,11 +201,12 @@ pub async fn check_share_exists(
     }
 }
 
-/// Delete a shared result (owner only - requires auth)
+/// Revoke a shared result using the one-time token returned to its creator.
 /// DELETE /api/shares/:share_id
 pub async fn delete_share(
     Extension(state): Extension<SharedResultsState>,
     Path(share_id): Path<String>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     if !SharedResult::is_valid_share_id(&share_id) {
         return (
@@ -209,7 +218,12 @@ pub async fn delete_share(
             .into_response();
     }
 
-    match state.store.delete(&share_id).await {
+    let revocation_token = headers
+        .get("x-share-revocation-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+
+    match state.store.revoke(&share_id, revocation_token).await {
         Ok(()) => (StatusCode::NO_CONTENT).into_response(),
         Err(SharedResultsStoreError::NotFound) => (
             StatusCode::NOT_FOUND,

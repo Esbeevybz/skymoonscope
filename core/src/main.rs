@@ -65,7 +65,7 @@ use axum::{
     Extension, Router,
 };
 use config::{Config, ConfigError};
-use prometheus::{Encoder, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder};
+use prometheus::{Encoder, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use simulation_service::{AnalysisResult, SimulationMetric, SimulationService};
@@ -148,6 +148,11 @@ struct AppConfig {
     /// Pre-shared secret for inbound webhook HMAC validation.
     #[serde(default = "default_inbound_webhook_secret")]
     inbound_webhook_secret: String,
+
+    /// Allowed inbound webhook clock skew in seconds; zero requires the current second.
+    /// Env: `WEBHOOK_TIMESTAMP_TOLERANCE_SECS`; default: 300.
+    #[serde(default = "crate::webhook_validation::default_timestamp_tolerance_secs")]
+    webhook_timestamp_tolerance_secs: u64,
     /// Job timeout in seconds (default 300).
     #[serde(default = "default_job_timeout_secs")]
     job_timeout_secs: u64,
@@ -182,6 +187,14 @@ struct AppConfig {
     /// L2 treats it as stale. Default 100 ≈ 8 minutes at 5 s/ledger.
     #[serde(default = "default_max_ledger_age")]
     max_ledger_age: u32,
+    /// TTL in seconds for the in-memory contract ledger cache (default 300).
+    #[serde(default = "default_ledger_cache_ttl_secs")]
+    ledger_cache_ttl_secs: u64,
+    /// Maximum number of simulations a single API key may run concurrently
+    /// before the service rejects further requests with `429 Too Many Requests`.
+    /// Env: `MAX_CONCURRENT_SIMULATIONS_PER_KEY` · Default: `8`
+    #[serde(default = "default_max_concurrent_simulations_per_key")]
+    max_concurrent_simulations_per_key: usize,
     /// Maximum on-disk simulation cache size in megabytes (default 100).
     #[serde(default = "default_max_cache_size_mb")]
     max_cache_size_mb: u64,
@@ -192,7 +205,14 @@ struct AppConfig {
     /// Broadcast channel capacity for the WebSocket event bus (issue #565).
     /// Controls the per-subscriber in-flight event buffer; slow consumers
     /// that fall behind receive `RecvError::Lagged` (backpressure via drop).
-    /// Clamped to [16, 65536]. Default 256.
+    /// Clamped to [16, 65536]; a value outside that range is adjusted and a
+    /// warning is logged at startup.
+    ///
+    /// Tradeoff: memory per subscriber grows linearly with this value, so a
+    /// larger capacity keeps more buffered events (fewer dropped events under
+    /// bursty load) at the cost of more RAM per connected subscriber. Raise it
+    /// for high-throughput deployments; the 65536 ceiling keeps a
+    /// misconfiguration from exhausting memory. Default 256.
     #[serde(default = "default_event_bus_capacity")]
     event_bus_capacity: usize,
     /// Emit structured JSON log lines instead of the default human-readable
@@ -212,6 +232,23 @@ struct AppConfig {
     /// Env: `ALARM_DEDUP_WINDOW_SECS`. Default 60.
     #[serde(default = "default_alarm_dedup_window_secs")]
     alarm_dedup_window_secs: u64,
+    /// Number of consecutive provider failures before the circuit breaker
+    /// opens (issue #507). Env: `CIRCUIT_BREAKER_THRESHOLD`. Default 3.
+    #[serde(default = "default_circuit_breaker_threshold")]
+    circuit_breaker_threshold: u32,
+    /// Seconds a tripped circuit breaker stays open before probing the
+    /// provider again (issue #507). Env: `CIRCUIT_BREAKER_COOLDOWN_SECS`.
+    /// Default 300 (5 minutes).
+    #[serde(default = "default_circuit_breaker_cooldown_secs")]
+    circuit_breaker_cooldown_secs: u64,
+    /// Bearer token required to access `/metrics` (issue #763). When empty,
+    /// only IPs in `metrics_allowed_ips` may access the endpoint.
+    #[serde(default)]
+    metrics_auth_token: String,
+    /// Comma-separated list of IP addresses allowed to access `/metrics`
+    /// without a bearer token (issue #763).
+    #[serde(default)]
+    metrics_allowed_ips: String,
 }
 
 fn default_health_check_interval() -> u64 {
@@ -280,6 +317,14 @@ fn default_max_ledger_age() -> u32 {
     100
 }
 
+fn default_ledger_cache_ttl_secs() -> u64 {
+    300
+}
+
+fn default_max_concurrent_simulations_per_key() -> usize {
+    8
+}
+
 fn default_max_cache_size_mb() -> u64 {
     100
 }
@@ -294,6 +339,16 @@ fn default_event_bus_capacity() -> usize {
 /// library config surface agree on a single default.
 fn default_alarm_dedup_window_secs() -> u64 {
     60
+}
+
+/// Default circuit-breaker failure threshold (issue #507).
+fn default_circuit_breaker_threshold() -> u32 {
+    3
+}
+
+/// Default circuit-breaker cooldown in seconds (issue #507).
+fn default_circuit_breaker_cooldown_secs() -> u64 {
+    300
 }
 
 fn default_allowed_origins() -> String {
@@ -346,6 +401,10 @@ fn load_config() -> Result<AppConfig, ConfigError> {
         .set_default("simulation_mode", "failover")?
         .set_default("database_url", "sqlite://sky-moon-scope.db")?
         .set_default("inbound_webhook_secret", "")?
+        .set_default(
+            "webhook_timestamp_tolerance_secs",
+            crate::webhook_validation::default_timestamp_tolerance_secs(),
+        )?
         .set_default("job_timeout_secs", 300)?
         .set_default("max_concurrent_jobs", 10)?
         .set_default("event_worker_threads", 4)?
@@ -356,6 +415,11 @@ fn load_config() -> Result<AppConfig, ConfigError> {
         .set_default("emergency_verification_paused", false)?
         .set_default("disk_cache_path", "")?
         .set_default("max_ledger_age", 100)?
+        .set_default("ledger_cache_ttl_secs", default_ledger_cache_ttl_secs())?
+        .set_default(
+            "max_concurrent_simulations_per_key",
+            default_max_concurrent_simulations_per_key(),
+        )?
         .set_default("max_cache_size_mb", 100)?
         .set_default("cors_allowed_origins", "")?
         .set_default("event_bus_capacity", 256)?
@@ -369,7 +433,18 @@ fn load_config() -> Result<AppConfig, ConfigError> {
         .set_default("allowed_origins", "")?
         .build()?;
 
-    settings.try_deserialize()
+    let app_config: AppConfig = settings.try_deserialize()?;
+    if app_config.server_port == 0
+        && env::var("APP_ENV")
+            .is_ok_and(|environment| environment.eq_ignore_ascii_case("production"))
+    {
+        return Err(ConfigError::Message(
+            "SERVER_PORT must be between 1 and 65535 in production; port 0 requests an OS-assigned port."
+                .to_string(),
+        ));
+    }
+
+    Ok(app_config)
 }
 
 /// Build the tracing `EnvFilter` from the configured log directive
@@ -582,17 +657,28 @@ pub(crate) struct AppMetrics {
     indexing_errors_total: IntCounterVec,
     /// Depth of background job queues, by queue name.
     job_queue_depth: prometheus::GaugeVec,
+    /// Persisted dead-letter fee records still awaiting operator recovery.
+    dead_letter_fee_records_unprocessed: IntGauge,
 }
 
 impl AppMetrics {
     fn new() -> Result<Self, prometheus::Error> {
+        // Keep metric state instance-local so separate test fixtures cannot leak gauge values.
         let registry = Registry::new();
 
         let simulation_latency_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "simulation_latency_seconds",
                 "Latency of simulation requests in seconds",
-            ),
+            )
+            // Explicit buckets so long-running simulations keep granularity for
+            // p99 alerting (ISSUE-067). The 15.0, 30.0 and 45.0 boundaries map
+            // to 15 000 ms, 30 000 ms and 45 000 ms, with 60.0 s as the top
+            // finite bucket.
+            .buckets(vec![
+                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
+                60.0,
+            ]),
             &["endpoint"],
         )?;
         let rpc_error_count_total = IntCounterVec::new(
@@ -624,26 +710,47 @@ impl AppMetrics {
             &["host"],
         )?;
         let host_memory_usage_percent = prometheus::GaugeVec::new(
+            Opts::new(
                 "host_memory_usage_percent",
                 "Host-wide memory usage percentage (0-100) sampled by the system alarm monitor",
+            ),
+            &["host"],
+        )?;
         let process_memory_bytes = prometheus::GaugeVec::new(
+            Opts::new(
                 "process_memory_bytes",
                 "Resident memory size of the Sky Moon Scope process in bytes",
+            ),
             &["process"],
+        )?;
         let indexing_latency_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "indexing_latency_seconds",
                 "Latency of ledger indexing/collection cycles in seconds",
+            ),
             &["stage"],
+        )?;
         let events_processed_total = IntCounterVec::new(
+            Opts::new(
                 "events_processed_total",
                 "Total number of ledger events successfully processed",
+            ),
+            &["stage"],
+        )?;
         let indexing_errors_total = IntCounterVec::new(
+            Opts::new(
                 "indexing_errors_total",
                 "Total number of indexing cycle failures",
+            ),
+            &["stage"],
+        )?;
         let job_queue_depth = prometheus::GaugeVec::new(
             Opts::new("job_queue_depth", "Current depth of background job queues"),
             &["queue"],
+        )?;
+        let dead_letter_fee_records_unprocessed = IntGauge::new(
+            "dead_letter_fee_records_unprocessed",
+            "Persisted dead-letter fee records awaiting operator recovery",
         )?;
 
         registry.register(Box::new(simulation_latency_seconds.clone()))?;
@@ -657,6 +764,7 @@ impl AppMetrics {
         registry.register(Box::new(events_processed_total.clone()))?;
         registry.register(Box::new(indexing_errors_total.clone()))?;
         registry.register(Box::new(job_queue_depth.clone()))?;
+        registry.register(Box::new(dead_letter_fee_records_unprocessed.clone()))?;
 
         Ok(Self {
             registry,
@@ -671,6 +779,7 @@ impl AppMetrics {
             events_processed_total,
             indexing_errors_total,
             job_queue_depth,
+            dead_letter_fee_records_unprocessed,
         })
     }
 }
@@ -1126,11 +1235,12 @@ async fn analyze(
     tracing::info!("Received analyze request");
 
     let args = payload.args.clone().unwrap_or_default();
-    let cache_key = SimulationCache::generate_key_with_network(
+    let wasm_hash = state.engine.local_wasm_hash(&payload.contract_id).await?;
+    let cache_key = SimulationCache::generate_key(
         &payload.contract_id,
         &payload.function_name,
         &args,
-        &state.network_passphrase,
+        wasm_hash.as_ref().map(|hash| hash.as_slice()),
     );
 
     // Track simulation latency
@@ -1411,6 +1521,105 @@ async fn analyze_wasm(
         .set(report.nutrition.efficiency_score as f64);
 
     Ok(Json(report))
+}
+
+/// Configuration for `/metrics` access control (issue #763).
+#[derive(Clone, Default)]
+struct MetricsAuthConfig {
+    token: Option<String>,
+    allowed_ips: Vec<String>,
+}
+
+impl MetricsAuthConfig {
+    fn from_env() -> Self {
+        let token = env::var("METRICS_AUTH_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        let allowed_ips = env::var("METRICS_ALLOWED_IPS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self {
+            token,
+            allowed_ips,
+        }
+    }
+}
+
+/// Middleware guarding `/metrics` (issue #763). Accepts either a matching
+/// `Authorization: Bearer <METRICS_AUTH_TOKEN>` header or a request from an
+/// allowlisted IP in `METRICS_ALLOWED_IPS`; returns 401 otherwise.
+async fn metrics_auth_middleware(
+    State(config): State<Arc<MetricsAuthConfig>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let bearer_ok = config.token.as_deref().is_some_and(|expected| {
+        req.headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|provided| provided == expected)
+    });
+
+    let ip_ok = if config.allowed_ips.is_empty() {
+        false
+    } else {
+        let forwarded = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(|s| s.trim().to_string());
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip().to_string());
+        forwarded
+            .or(peer)
+            .is_some_and(|ip| config.allowed_ips.iter().any(|allowed| allowed == &ip))
+    };
+
+    if bearer_ok || ip_ok {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response()
+    }
+}
+
+/// Middleware that assigns a UUID v4 `request_id` to every request (issue #762).
+/// Honors an incoming `x-request-id` header when present, injects the id into
+/// the active tracing span so all log lines within the request carry it, and
+/// echoes it back in the `x-request-id` response header.
+async fn request_id_middleware(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let span = tracing::info_span!("request", request_id = %request_id);
+    let _guard = span.enter();
+
+    let mut response = next.run(req).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-request-id"),
+            value,
+        );
+    }
+    response
 }
 
 async fn metrics_handler(
@@ -1809,6 +2018,7 @@ pub struct GasGolfingResponse {
     responses(
         (status = 200, description = "Gas golfing analysis completed", body = GasGolfingResponse),
         (status = 400, description = "Invalid WASM data"),
+        (status = 413, description = "WASM payload exceeds the 2 MB limit"),
         (status = 500, description = "Analysis failed")
     ),
     tag = "Analysis"
@@ -1824,9 +2034,30 @@ async fn analyze_gas_golfing(
         "Received gas golfing analysis request"
     );
 
+    // ── Enforce the per-request WASM size cap before decoding (issue #529) ──
+    // Base64 expands by 4/3, so bound the encoded payload first to avoid
+    // allocating a large decoded buffer for oversized inputs.
+    const MAX_WASM_BYTES: usize = 2 * 1024 * 1024; // 2 MB
+    const MAX_BASE64_LEN: usize = (MAX_WASM_BYTES / 3 + 1) * 4;
+    if payload.wasm_bytes.len() > MAX_BASE64_LEN {
+        return Err(AppError::PayloadTooLarge(format!(
+            "WASM file too large: encoded payload of {} bytes exceeds the {} byte (2 MB) decoded limit",
+            payload.wasm_bytes.len(),
+            MAX_WASM_BYTES,
+        )));
+    }
+
     let wasm_bytes = BASE64
         .decode(&payload.wasm_bytes)
         .map_err(|e| AppError::BadRequest(format!("Invalid base64 WASM data: {}", e)))?;
+
+    if wasm_bytes.len() > MAX_WASM_BYTES {
+        return Err(AppError::PayloadTooLarge(format!(
+            "WASM file too large: {} bytes exceeds the {} byte (2 MB) limit",
+            wasm_bytes.len(),
+            MAX_WASM_BYTES,
+        )));
+    }
 
     let contract_name = payload.contract_name.clone();
 
@@ -1981,9 +2212,13 @@ async fn fee_analytics(
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        analyze, analyze_wasm, optimize_limits, compare_handler,
+        analyze, analyze_wasm, analyze_wasm_profile, analyze_wasm_branches,
+        optimize_limits, compare_handler, analyze_gas_golfing,
         auth::challenge_handler, auth::verify_handler, auth::jwks_handler,
-        fee_recommend, fee_history, fee_analytics, batch_contract_state
+        fee_recommend, fee_history, fee_analytics, batch_contract_state,
+        health_check, healthz, readyz,
+        registry_providers, registry_peers, registry_gossip,
+        leader_health, incoming_webhook
     ),
     components(schemas(
         AnalyzeRequest, AnalyzeWasmRequest, AnalyzeWasmBranchesRequest,
@@ -2005,21 +2240,57 @@ async fn fee_analytics(
         crate::fee_analytics::MarketConditions,
         crate::fee_analytics::ModelBreakdown,
         crate::fee_analytics::TrendDirection,
-        BatchStateItem, BatchStateRequest, ContractStateResult, BatchStateResponse
+        GasGolfingRequest, GasGolfingResponse,
+        crate::gas_golfing::GasGolfingReport,
+        ProfileRequest, ProfileResponse,
+        crate::profiling_webhooks::ProfilingWebhookConfig,
+        BatchStateItem, BatchStateRequest, ContractStateResult, BatchStateResponse,
+        crate::rpc_provider::ProviderHealthReport,
+        crate::rpc_provider::PeerHealthReport,
+        crate::rpc_provider::RegistrySnapshot
     )),
     tags(
         (name = "Analysis", description = "Soroban contract resource analysis endpoints"),
         (name = "Auth", description = "SEP-10 wallet authentication"),
         (name = "Fee Market", description = "Stellar/Soroban fee market analysis and prediction"),
-        (name = "Streaming", description = "WebSocket real-time simulation progress streaming")
+        (name = "Streaming", description = "WebSocket real-time simulation progress streaming"),
+        (name = "Contracts", description = "Contract state snapshot endpoints"),
+        (name = "Health", description = "Liveness, readiness and leader-lock health probes"),
+        (name = "Registry", description = "RPC provider registry gossip and health endpoints"),
+        (name = "Webhooks", description = "Inbound webhook ingestion")
+    ),
+    servers(
+        (url = "/", description = "Current deployment")
     ),
     info(
         title = "Sky Moon Scope API",
         version = "0.1.0",
-        description = "API for analyzing Soroban smart contract resource consumption and fee market predictions"
+        description = "API for analyzing Soroban smart contract resource consumption and fee market predictions. \
+                       The machine-readable OpenAPI 3.1 document is served at `/openapi.json`."
     )
 )]
 struct ApiDoc;
+
+/// `GET /openapi.json` — serves the generated OpenAPI 3.1 document.
+async fn openapi_json() -> impl IntoResponse {
+    let spec = ApiDoc::openapi();
+    match spec.to_json() {
+        Ok(json) => (
+            StatusCode::OK,
+            [(HeaderName::from_static("content-type"), HeaderValue::from_static("application/json"))],
+            json,
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to serialize OpenAPI document");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "failed to serialize OpenAPI document" })),
+            )
+                .into_response()
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, ToSchema)]
 struct BatchStateItem {
@@ -2142,14 +2413,35 @@ async fn incoming_webhook(
     StatusCode::OK
 }
 
+#[utoipa::path(
+    get,
+    path = "/health",
+    responses((status = 200, description = "Service is healthy", body = String)),
+    tag = "Health"
+)]
 async fn health_check() -> &'static str {
     "OK"
 }
 
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    responses((status = 200, description = "Process is alive")),
+    tag = "Health"
+)]
 async fn healthz() -> StatusCode {
     StatusCode::OK
 }
 
+#[utoipa::path(
+    get,
+    path = "/readyz",
+    responses(
+        (status = 200, description = "All dependencies are ready"),
+        (status = 503, description = "At least one dependency is unavailable")
+    ),
+    tag = "Health"
+)]
 async fn readyz(State(state): State<Arc<AppState>>) -> StatusCode {
     let providers_healthy = !state.provider_registry.healthy_providers().await.is_empty();
     let db_healthy = state.fee_store.get_sample_count().await.is_ok();
@@ -2202,18 +2494,37 @@ async fn readyz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/registry/providers",
+    responses((status = 200, description = "Health reports for all configured RPC providers", body = Vec<crate::rpc_provider::ProviderHealthReport>)),
+    tag = "Registry"
+)]
 async fn registry_providers(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<crate::rpc_provider::ProviderHealthReport>> {
     Json(state.provider_registry.provider_reports().await)
 }
 
+#[utoipa::path(
+    get,
+    path = "/registry/peers",
+    responses((status = 200, description = "Health reports for all known registry peers", body = Vec<crate::rpc_provider::PeerHealthReport>)),
+    tag = "Registry"
+)]
 async fn registry_peers(
     State(state): State<Arc<AppState>>,
 ) -> Json<Vec<crate::rpc_provider::PeerHealthReport>> {
     Json(state.provider_registry.peer_reports().await)
 }
 
+#[utoipa::path(
+    post,
+    path = "/registry/gossip",
+    request_body = RegistrySnapshot,
+    responses((status = 200, description = "Merged registry snapshot", body = RegistrySnapshot)),
+    tag = "Registry"
+)]
 async fn registry_gossip(
     State(state): State<Arc<AppState>>,
     Json(snapshot): Json<RegistrySnapshot>,
@@ -2221,6 +2532,7 @@ async fn registry_gossip(
     state.provider_registry.merge_snapshot(snapshot).await;
     Json(state.provider_registry.registry_snapshot().await)
 }
+>>>> REPLACE
 
 #[tokio::main]
 async fn main() {
@@ -3116,191 +3428,13 @@ async fn join_worker_handles(handles: Vec<tokio::task::JoinHandle<()>>) {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Integration Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(any())]
-mod tests {
-    use super::*;
-    use crate::simulation::{SimulationError, SorobanResources};
-
-    #[test]
-    fn batch_state_groups_entries_by_requested_contract() {
-        let requested = vec![
-            BatchStateItem {
-                contract_id: "CA".to_string(),
-                key_paths: vec!["key-a".to_string()],
-            },
-            BatchStateItem {
-                contract_id: "CB".to_string(),
-                key_paths: vec!["key-b".to_string()],
-            },
-        ];
-        let entries = vec![
-            serde_json::json!({"key": "key-b", "xdr": "value-b"}),
-            serde_json::json!({"key": "key-a", "xdr": "value-a"}),
-        ];
-
-        let response = group_batch_entries(&requested, &entries);
-        assert_eq!(response.contracts.len(), 2);
-        assert_eq!(response.contracts[0].contract_id, "CA");
-        assert_eq!(response.contracts[0].entries[0]["xdr"], "value-a");
-        assert_eq!(response.contracts[1].entries[0]["xdr"], "value-b");
-    }
-
-    #[test]
-    fn test_error_mapping_node_error() {
-        let sim_err = SimulationError::NodeError("Invalid contract ID".to_string());
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::BadRequest(msg) => {
-                assert!(msg.contains("Invalid contract ID"));
-            }
-            _ => panic!("Expected BadRequest, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_error_mapping_invalid_contract() {
-        let sim_err = SimulationError::InvalidContract("Contract not found".to_string());
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::BadRequest(msg) => {
-                assert!(msg.contains("Contract not found"));
-            }
-            _ => panic!("Expected BadRequest, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_error_mapping_timeout() {
-        let sim_err = SimulationError::NodeTimeout;
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::Internal(msg) => {
-                assert!(msg.contains("timed out"));
-            }
-            _ => panic!("Expected Internal, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_error_mapping_rpc_request_failed() {
-        let sim_err = SimulationError::RpcRequestFailed("Connection refused".to_string());
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::Internal(msg) => {
-                assert!(msg.contains("Connection refused"));
-            }
-            _ => panic!("Expected Internal, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_error_mapping_network_error() {
-        // Create a mock reqwest error (we can't easily create one, so test via RpcRequestFailed)
-        let sim_err = SimulationError::RpcRequestFailed("Network unreachable".to_string());
-        let app_err: AppError = sim_err.into();
-
-        match app_err {
-            AppError::Internal(msg) => {
-                assert!(msg.contains("Network unreachable"));
-            }
-            _ => panic!("Expected Internal, got {:?}", app_err),
-        }
-    }
-
-    #[test]
-    fn test_resource_report_includes_cost_stroops() {
-        let sim_result = SimulationResult {
-            resources: SorobanResources {
-                cpu_instructions: 1000000,
-                ram_bytes: 2048,
-                ledger_read_bytes: 512,
-                ledger_write_bytes: 256,
-                transaction_size_bytes: 1024,
-            },
-            transaction_hash: None,
-            latest_ledger: 12345,
-            cost_stroops: 5000,
-            state_dependency: None,
-            ttl_analysis: None,
-            transaction_data: "AAA".to_string(),
-            call_graph: None,
-            state_snapshot: None,
-            protocol_version: 0,
-        };
-
-        let insights_engine = InsightsEngine::new();
-        let report = to_report(&sim_result, &insights_engine, None, false);
-
-        assert_eq!(report.cost_stroops, 5000);
-        assert_eq!(report.cpu_instructions, 1000000);
-        assert_eq!(report.ram_bytes, 2048);
-        assert_eq!(report.ledger_read_bytes, 512);
-        assert_eq!(report.ledger_write_bytes, 256);
-        assert_eq!(report.transaction_size_bytes, 1024);
-    }
-
-    #[test]
-    fn test_app_config_default_simulation_timeout() {
-        // Verify the default timeout function returns 30 seconds
-        assert_eq!(default_simulation_timeout_secs(), 30);
-    }
-
-    #[test]
-    fn test_app_config_default_simulation_mode() {
-        assert_eq!(default_simulation_mode(), "failover");
-    }
-
-    #[test]
-    fn test_simulation_engine_timeout_configurable() {
-        use std::time::Duration;
-
-        // Create a mock registry (we can't easily create one without mocking)
-        // Instead, test that the SimulationEngine has timeout methods
-        let engine = SimulationEngine::new("https://test.com".to_string());
-
-        // Default should be 30 seconds
-        assert_eq!(engine.timeout(), Duration::from_secs(30));
-    }
-    // ── API integration tests for /analyze/wasm/profile ──────────────────────
-
-    /// Build a minimal valid WASM module with one exported function `add` that
-    /// returns i32 (i32.const 42; end). Mirrors the helper in simulation.rs.
-    fn minimal_wasm_bytes() -> Vec<u8> {
-        use wasm_encoder::{
-            CodeSection, ExportKind, ExportSection, Function, FunctionSection, Module, TypeSection,
-            ValType,
-        };
-        let mut module = Module::new();
-        let mut types = TypeSection::new();
-        types.ty().function([], [ValType::I32]);
-        module.section(&types);
-        let mut functions = FunctionSection::new();
-        functions.function(0);
-        module.section(&functions);
-        let mut exports = ExportSection::new();
-        exports.export("add", ExportKind::Func, 0);
-        module.section(&exports);
-        let mut codes = CodeSection::new();
-        let mut f = Function::new(vec![]);
-        f.instruction(&wasm_encoder::Instruction::I32Const(42));
-        f.instruction(&wasm_encoder::Instruction::End);
-        codes.function(&f);
-        module.section(&codes);
-        module.finish()
-    }
-
-    fn build_test_app() -> Router {
+/// `/health/leader` — reports leader-lock status including degraded state and
+/// the last Redis error (issue #506).
+async fn leader_health(
+    Extension(state): Extension<LeaderLockHealthState>,
+) -> impl IntoResponse {
+    fn build_metrics_test_app(config: MetricsAuthConfig) -> Router {
         use std::sync::Arc;
-        let event_pool = Arc::new(EventWorkerPool::new(4).unwrap());
         let app_state = Arc::new(AppState {
             engine: SimulationEngine::new("https://test.example.com".to_string()),
             provider_registry: Arc::new(ProviderRegistry::new(Default::default())),
@@ -3309,29 +3443,153 @@ mod tests {
             gas_golfing_analyzer: GasGolfingAnalyzer::new(),
             simulation_timeout: std::time::Duration::from_secs(30),
             job_queue: JobQueue::new(10),
-            event_worker_pool: Arc::clone(&event_pool),
+            event_worker_pool: Arc::new(EventWorkerPool::new(4).unwrap()),
             fee_analytics_engine: FeeAnalyticsEngine::new(),
             fee_store: Arc::new(FeeStore::new()),
             metrics: Arc::new(AppMetrics::new().unwrap()),
             simulation_bus: Arc::new(SimulationBus::new(100)),
             network_passphrase: "Test SDF Network ; September 2015".to_string(),
         });
-        let auth_state = Arc::new(auth::AuthState::new(
-            "test-secret".to_string(),
-            None,
-            "Test SDF Network ; September 2015".to_string(),
-        ));
-        let protected = Router::new()
-            .route("/analyze/wasm/profile", post(analyze_wasm_profile))
-            .route_layer(middleware::from_fn(auth::auth_middleware));
-        let webhook_secret = Arc::new("a-secret-that-is-at-least-thirty-two-bytes".to_string());
         Router::new()
-            .route("/api/v1/webhooks/incoming", post(incoming_webhook))
-            .merge(protected)
-            .layer(Extension(auth_state))
-            .layer(Extension(webhook_validation::InboundWebhookSecret(webhook_secret)))
-            .layer(Extension(webhook_validation::InboundWebhookNonceCache::default()))
+            .route("/metrics", get(metrics_handler))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::new(config),
+                metrics_auth_middleware,
+            ))
+            .layer(middleware::from_fn(request_id_middleware))
             .with_state(app_state)
+    }
+
+    #[tokio::test]
+    async fn test_metrics_requires_auth_returns_401() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_valid_bearer_returns_200() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_wrong_bearer_returns_401() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_with_allowlisted_ip_returns_200() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec!["10.0.0.5".to_string()],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("x-forwarded-for", "10.0.0.5")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_request_id_middleware_sets_response_header() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rid = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id response header should be present");
+        assert!(uuid::Uuid::parse_str(rid).is_ok(), "request_id should be a UUID");
+    }
+
+    #[tokio::test]
+    async fn test_request_id_middleware_honors_incoming_header() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = build_metrics_test_app(MetricsAuthConfig {
+            token: Some("metrics-secret".to_string()),
+            allowed_ips: vec![],
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer metrics-secret")
+            .header("x-request-id", "incoming-request-id-123")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("incoming-request-id-123")
+        );
     }
 
     fn make_jwt(secret: &str) -> String {
@@ -3449,6 +3707,31 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_openapi_json_route_serves_spec() {
+        use axum::body::Body;
+        use http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let app = Router::new().route("/openapi.json", get(openapi_json));
+        let req = Request::builder()
+            .method("GET")
+            .uri("/openapi.json")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spec: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(spec["openapi"].as_str().unwrap_or_default().split('.').next(), Some("3"));
+        assert!(spec["paths"].get("/analyze/wasm/profile").is_some());
+        assert!(spec["paths"].get("/fees/recommend").is_some());
+        assert!(spec["paths"].get("/api/v1/contracts/batch-state").is_some());
     }
 
     #[tokio::test]
@@ -3597,4 +3880,54 @@ async fn analyze_simulation(
 ) -> Result<Json<AnalysisResult>, AppError> {
     let result = simulation_service.record_and_analyze(metric).await?;
     Ok(Json(result))
+}
+
+/// Shared handle to the fee collector's leader lock for health reporting
+/// (issue #506). `None` when fee analysis is disabled or the lock could not
+/// be constructed.
+#[derive(Clone)]
+struct LeaderLockHealthState {
+    lock: Option<Arc<leader_lock::RedisLeaderLock>>,
+}
+
+/// Shared handle to the verified-contract register (issue #509).
+#[derive(Clone)]
+struct ContractRegisterState {
+    register: Arc<crate::contract_registry::ContractRegister>,
+}
+
+/// `/health/leader` — reports leader-lock status including degraded state and
+/// the last Redis error (issue #506).
+async fn leader_health(
+    Extension(state): Extension<LeaderLockHealthState>,
+) -> impl IntoResponse {
+    match state.lock {
+        None => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "disabled",
+                "degraded": false,
+                "leader": false,
+                "last_error": Value::Null,
+            })),
+        ),
+        Some(lock) => {
+            let health = lock.health();
+            let status = if health.degraded {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "status": if health.degraded { "degraded" } else { "ok" },
+                    "degraded": health.degraded,
+                    "leader": health.is_leader,
+                    "consecutive_failures": health.consecutive_failures,
+                    "last_error": health.last_error,
+                })),
+            )
+        }
+    }
 }

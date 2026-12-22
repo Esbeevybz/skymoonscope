@@ -1,5 +1,5 @@
 use crate::simulation::{SimulationEngine, SimulationError, SorobanResources};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::path::PathBuf;
 use thiserror::Error;
 use utoipa::ToSchema;
@@ -72,22 +72,51 @@ impl Snapshot {
     }
 }
 
+/// Round a percentage change value to two decimal places.
+pub fn round_two_decimals(val: f64) -> f64 {
+    if !val.is_finite() {
+        return val;
+    }
+    let rounded = (val * 100.0).round() / 100.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+fn serialize_rounded_f64<S>(val: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_f64(round_two_decimals(*val))
+}
+
 /// Percentage change for each tracked resource metric.
+///
+/// All percent-change values are rounded to two decimal places before
+/// serialisation (e.g. `15.42` means a 15.42% increase) to prevent floating-point
+/// drift across successive comparisons.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ResourceDelta {
-    /// CPU instruction change (e.g. +15.4 means 15.4% increase)
+    /// CPU instruction change percentage, rounded to two decimal places (e.g. +15.40 means 15.4% increase)
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(15.4))]
     pub cpu_instructions: f64,
-    /// RAM byte change
+    /// RAM byte change percentage, rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(-2.1))]
     pub ram_bytes: f64,
-    /// Ledger read bytes change
+    /// Ledger read bytes change percentage, rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(0.0))]
     pub ledger_read_bytes: f64,
-    /// Ledger write bytes change
+    /// Ledger write bytes change percentage, rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(5.3))]
     pub ledger_write_bytes: f64,
-    /// Transaction size bytes change
+    /// Transaction size bytes change percentage, rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     #[schema(example = json!(1.0))]
     pub transaction_size_bytes: f64,
 }
@@ -95,9 +124,12 @@ pub struct ResourceDelta {
 /// A single regression alert for a resource that exceeds the threshold.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RegressionFlag {
+    // Keep this object-shaped payload forward-compatible: older clients must
+    // continue to deserialize flags when the server adds new fields.
     /// The resource that regressed (e.g. "cpu_instructions")
     pub resource: String,
-    /// Percentage change
+    /// Percentage change rounded to two decimal places
+    #[serde(serialize_with = "serialize_rounded_f64")]
     pub change_percent: f64,
     /// "high" if >10%, "critical" if >25%
     pub severity: String,
@@ -293,7 +325,8 @@ fn pct_change(current: u64, base: u64) -> f64 {
     if base == 0 {
         return 0.0;
     }
-    ((current as f64 - base as f64) / base as f64) * 100.0
+    let val = ((current as f64 - base as f64) / base as f64) * 100.0;
+    round_two_decimals(val)
 }
 
 /// Pretty-print a `RegressionReport` to stdout (used by the CLI).
@@ -408,6 +441,25 @@ mod tests {
     }
 
     #[test]
+    fn test_calculate_deltas_precision_rounding() {
+        let current = make_resources(1, 10003, 1001, 100, 200);
+        let base = make_resources(3, 10000, 1000, 100, 200);
+
+        let deltas = calculate_deltas(&current, &base);
+
+        // (1 - 3) / 3 * 100 = -66.666666... rounded to 2 decimal places = -66.67
+        assert_eq!(deltas.cpu_instructions, -66.67);
+        // (10003 - 10000) / 10000 * 100 = 0.03%
+        assert_eq!(deltas.ram_bytes, 0.03);
+        // (1001 - 1000) / 1000 * 100 = 0.1%
+        assert_eq!(deltas.ledger_read_bytes, 0.1);
+
+        let json = serde_json::to_string(&deltas).expect("should serialize");
+        assert!(json.contains("\"cpu_instructions\":-66.67"));
+        assert!(json.contains("\"ram_bytes\":0.03"));
+    }
+
+    #[test]
     fn test_calculate_deltas_zero_base() {
         let current = make_resources(500, 0, 0, 0, 0);
         let base = make_resources(0, 0, 0, 0, 0);
@@ -509,6 +561,24 @@ mod tests {
         assert_eq!(deserialized.current.cpu_instructions, 1150);
         assert_eq!(deserialized.base.cpu_instructions, 1000);
         assert!((deserialized.deltas.cpu_instructions - 15.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_regression_report_ignores_future_flag_fields() {
+        let json = r#"
+        {
+            "current": {"cpu_instructions": 1150, "ram_bytes": 2000, "ledger_read_bytes": 500, "ledger_write_bytes": 300, "transaction_size_bytes": 100},
+            "base": {"cpu_instructions": 1000, "ram_bytes": 2000, "ledger_read_bytes": 400, "ledger_write_bytes": 300, "transaction_size_bytes": 100},
+            "deltas": {"cpu_instructions": 15.0, "ram_bytes": 0.0, "ledger_read_bytes": 25.0, "ledger_write_bytes": 0.0, "transaction_size_bytes": 0.0},
+            "regression_flags": [{"resource": "cpu_instructions", "change_percent": 15.0, "severity": "high", "flag_code": "future_server_flag"}],
+            "summary": "2 regression(s) detected"
+        }
+        "#;
+
+        let report: RegressionReport = serde_json::from_str(json)
+            .expect("new server flag fields must not break older clients");
+        assert_eq!(report.regression_flags.len(), 1);
+        assert_eq!(report.regression_flags[0].resource, "cpu_instructions");
     }
 
     #[test]

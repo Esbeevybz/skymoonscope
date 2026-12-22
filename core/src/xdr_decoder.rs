@@ -9,7 +9,31 @@ use soroban_sdk::xdr::{
     TransactionResultMeta,
 };
 use std::io::Cursor;
+use stellar_strkey::Strkey;
 use thiserror::Error;
+
+/// Maximum size, in bytes, of a base64-decoded XDR payload accepted by the
+/// decoder.  This bounds the amount of memory an untrusted caller can force
+/// the server to allocate while parsing.
+pub const MAX_XDR_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Maximum nesting depth permitted while parsing untrusted XDR.
+const MAX_XDR_DEPTH: u32 = 500;
+
+/// Maximum length of a variable-length XDR container (vectors, strings, ...).
+const MAX_XDR_LENGTH: u32 = 1_000_000;
+
+/// Build a bounded [`Limits`] configuration for parsing untrusted XDR.
+///
+/// Unlike [`Limits::none`], this caps the total input size, nesting depth and
+/// container lengths so a malformed payload cannot exhaust server memory.
+fn bounded_limits() -> Limits {
+    Limits {
+        depth: MAX_XDR_DEPTH,
+        len: MAX_XDR_LENGTH,
+        input: MAX_XDR_PAYLOAD_BYTES,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DecodedTransactionResult {
@@ -22,7 +46,10 @@ pub struct DecodedTransactionResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DecodedInvocation {
-    /// Transaction source account in lossless XDR debug representation.
+    /// Transaction source account as a canonical Stellar StrKey address
+    /// (e.g. `G...` for a plain Ed25519 key, `M...` for a muxed account).
+    /// This is a stable, human-readable identifier suitable for routing,
+    /// logging, and external clients.
     pub invoker: String,
     pub contract: String,
     pub function: String,
@@ -79,6 +106,8 @@ pub enum XdrDecodeError {
     CorruptPayload(XdrDecodeErrorInfo),
     #[error("transaction metadata does not contain Soroban execution data")]
     MissingSorobanMetadata,
+    #[error("XDR payload too large: {size} bytes exceeds the {limit} byte limit")]
+    PayloadTooLarge { size: usize, limit: usize },
 }
 
 impl XdrDecodeError {
@@ -88,6 +117,7 @@ impl XdrDecodeError {
             XdrDecodeError::InvalidBase64 { offset, .. } => *offset,
             XdrDecodeError::CorruptPayload(info) => info.offset,
             XdrDecodeError::MissingSorobanMetadata => None,
+            XdrDecodeError::PayloadTooLarge { .. } => None,
         }
     }
 
@@ -113,6 +143,11 @@ impl XdrDecodeError {
                 kind: "soroban_metadata".to_string(),
                 offset: None,
                 message: "transaction metadata does not contain Soroban execution data".to_string(),
+            },
+            XdrDecodeError::PayloadTooLarge { size, limit } => XdrDecodeErrorInfo {
+                kind: "payload_size".to_string(),
+                offset: None,
+                message: format!("XDR payload too large: {size} bytes exceeds the {limit} byte limit"),
             },
         }
     }
@@ -140,8 +175,15 @@ impl XdrTransactionResultDecoder {
             }
         };
 
+        if bytes.len() > MAX_XDR_PAYLOAD_BYTES {
+            return Err(XdrDecodeError::PayloadTooLarge {
+                size: bytes.len(),
+                limit: MAX_XDR_PAYLOAD_BYTES,
+            });
+        }
+
         let mut cursor = Cursor::new(&bytes);
-        match T::read_xdr(&mut cursor, Limits::none()) {
+        match T::read_xdr(&mut cursor, bounded_limits()) {
             Ok(val) => Ok(val),
             Err(source) => {
                 let offset = Some(cursor.position() as usize);
@@ -192,29 +234,31 @@ impl XdrTransactionResultDecoder {
 
     /// Decodes a `SorobanTransactionMeta` into API-friendly diagnostics.
     ///
-    /// This is fallible because field values are attacker-controlled: a
-    /// malformed payload can encode resource fees whose sum overflows `i64`.
-    /// Such inputs return `Err` instead of panicking.
+    /// Fee values are RPC-provided and can be negative or overflow when added.
+    /// Totals are clamped to a non-negative, saturating sum while preserving the
+    /// reported components for diagnostics.
     pub fn decode_soroban_meta(
         meta: &SorobanTransactionMeta,
     ) -> Result<DecodedTransactionResult, XdrDecodeError> {
         let fees = match &meta.ext {
             SorobanTransactionMetaExt::V0 => ResourceFeeBreakdown::default(),
             SorobanTransactionMetaExt::V1(fees) => {
-                let total = fees
-                    .total_non_refundable_resource_fee_charged
-                    .checked_add(fees.total_refundable_resource_fee_charged)
-                    .ok_or_else(|| {
-                        XdrDecodeError::CorruptPayload(XdrDecodeErrorInfo {
-                            kind: "soroban_metadata".to_string(),
-                            offset: None,
-                            message: "resource fee total overflows i64".to_string(),
-                        })
-                    })?;
+                let non_refundable = fees.total_non_refundable_resource_fee_charged;
+                let refundable = fees.total_refundable_resource_fee_charged;
+                let rent = fees.rent_fee_charged;
+                if non_refundable < 0 || refundable < 0 || rent < 0 {
+                    tracing::warn!(
+                        non_refundable,
+                        refundable,
+                        rent,
+                        "negative Soroban resource fee component reported by RPC"
+                    );
+                }
+                let total = non_refundable.saturating_add(refundable).max(0);
                 ResourceFeeBreakdown {
-                    non_refundable: fees.total_non_refundable_resource_fee_charged,
-                    refundable: fees.total_refundable_resource_fee_charged,
-                    rent: fees.rent_fee_charged,
+                    non_refundable,
+                    refundable,
+                    rent,
                     total,
                 }
             }
@@ -266,7 +310,7 @@ fn decode_operations(
         .filter_map(|operation| match &operation.body {
             OperationBody::InvokeHostFunction(op) => match &op.host_function {
                 HostFunction::InvokeContract(args) => Some(DecodedInvocation {
-                    invoker: format!("{source:?}"),
+                    invoker: muxed_account_to_strkey(source),
                     contract: format!("{:?}", args.contract_address),
                     function: format_symbol(&args.function_name),
                     arguments: args.args.iter().map(format_sc_val).collect(),
@@ -276,6 +320,29 @@ fn decode_operations(
             _ => None,
         })
         .collect()
+}
+
+/// Convert a [`MuxedAccount`] to its canonical Stellar StrKey representation.
+///
+/// Plain Ed25519 keys become `G...` addresses; muxed accounts become `M...`
+/// addresses.  This produces a stable, human-readable string that external
+/// clients can parse reliably, unlike the Rust debug format which embeds
+/// internal implementation details.
+fn muxed_account_to_strkey(source: &soroban_sdk::xdr::MuxedAccount) -> String {
+    use soroban_sdk::xdr::MuxedAccount;
+    match source {
+        MuxedAccount::Ed25519(key) => {
+            Strkey::PublicKeyEd25519(stellar_strkey::ed25519::PublicKey(key.0))
+                .to_string()
+        }
+        MuxedAccount::MuxedEd25519(muxed) => {
+            Strkey::MuxedAccountEd25519(stellar_strkey::ed25519::MuxedAccount {
+                id: muxed.id,
+                ed25519: muxed.ed25519.0,
+            })
+            .to_string()
+        }
+    }
 }
 
 fn decode_event(event: &ContractEvent) -> DecodedContractEvent {
@@ -412,7 +479,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_fee_total_overflow_instead_of_panicking() {
+    fn clamps_negative_fee_total_to_zero() {
+        let meta = SorobanTransactionMeta {
+            ext: SorobanTransactionMetaExt::V1(SorobanTransactionMetaExtV1 {
+                ext: ExtensionPoint::V0,
+                total_non_refundable_resource_fee_charged: 100,
+                total_refundable_resource_fee_charged: -150,
+                rent_fee_charged: 0,
+            }),
+            events: VecM::default(),
+            return_value: ScVal::Void,
+            diagnostic_events: VecM::default(),
+        };
+
+        let decoded = XdrTransactionResultDecoder::decode_soroban_meta(&meta).unwrap();
+        assert_eq!(decoded.fees.non_refundable, 100);
+        assert_eq!(decoded.fees.refundable, -150);
+        assert_eq!(decoded.fees.total, 0);
+    }
+
+    #[test]
+    fn saturates_fee_total_on_i64_overflow() {
         let meta = SorobanTransactionMeta {
             ext: SorobanTransactionMetaExt::V1(SorobanTransactionMetaExtV1 {
                 ext: ExtensionPoint::V0,
@@ -425,15 +512,13 @@ mod tests {
             diagnostic_events: VecM::default(),
         };
 
-        // The helper must return Err rather than overflow-panicking.
-        let error = XdrTransactionResultDecoder::decode_soroban_meta(&meta).unwrap_err();
-        assert!(matches!(error, XdrDecodeError::CorruptPayload(_)));
-        assert_eq!(error.offset(), None);
+        let decoded = XdrTransactionResultDecoder::decode_soroban_meta(&meta).unwrap();
+        assert_eq!(decoded.fees.total, i64::MAX);
 
-        // ...and the same crafted payload through the string entry point.
+        // The same crafted payload remains decodable through the string entry point.
         let xdr = meta.to_xdr_base64(Limits::none()).unwrap();
-        let error = XdrTransactionResultDecoder::decode_soroban_meta_xdr(&xdr).unwrap_err();
-        assert!(matches!(error, XdrDecodeError::CorruptPayload(_)));
+        let decoded = XdrTransactionResultDecoder::decode_soroban_meta_xdr(&xdr).unwrap();
+        assert_eq!(decoded.fees.total, i64::MAX);
     }
 
     #[test]
@@ -457,5 +542,45 @@ mod tests {
         assert!(XdrTransactionResultDecoder::decode_soroban_meta_xdr(&garbage).is_err());
         assert!(XdrTransactionResultDecoder::decode_envelope(&garbage).is_err());
         assert!(XdrTransactionResultDecoder::decode(&garbage, Some(&garbage)).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_payload_before_parsing() {
+        // A base64 blob whose decoded size exceeds the 64 KB cap must be
+        // rejected without attempting to parse it.
+        let oversized = BASE64.encode(vec![0u8; MAX_XDR_PAYLOAD_BYTES + 1]);
+        let error = XdrTransactionResultDecoder::decode_soroban_meta_xdr(&oversized).unwrap_err();
+        match error {
+            XdrDecodeError::PayloadTooLarge { size, limit } => {
+                assert_eq!(size, MAX_XDR_PAYLOAD_BYTES + 1);
+                assert_eq!(limit, MAX_XDR_PAYLOAD_BYTES);
+            }
+            other => panic!("expected PayloadTooLarge, got {other:?}"),
+        }
+        assert!(XdrTransactionResultDecoder::decode_result_meta(&oversized).is_err());
+        assert!(XdrTransactionResultDecoder::decode_envelope(&oversized).is_err());
+    }
+
+    #[test]
+    fn accepts_payload_at_size_limit() {
+        // A payload exactly at the cap must still be parsed (and fail only
+        // because the bytes are not valid XDR, not because of the size guard).
+        let at_limit = BASE64.encode(vec![0u8; MAX_XDR_PAYLOAD_BYTES]);
+        let error = XdrTransactionResultDecoder::decode_soroban_meta_xdr(&at_limit).unwrap_err();
+        assert!(!matches!(error, XdrDecodeError::PayloadTooLarge { .. }));
+    }
+
+    #[test]
+    fn normal_payloads_still_decode_with_bounded_limits() {
+        let meta = SorobanTransactionMeta {
+            ext: SorobanTransactionMetaExt::V0,
+            events: VecM::default(),
+            return_value: ScVal::U32(99),
+            diagnostic_events: VecM::default(),
+        };
+        let xdr = meta.to_xdr_base64(Limits::none()).unwrap();
+        assert!(xdr.len() < MAX_XDR_PAYLOAD_BYTES);
+        let decoded = XdrTransactionResultDecoder::decode_soroban_meta_xdr(&xdr).unwrap();
+        assert_eq!(decoded.return_value, "99");
     }
 }

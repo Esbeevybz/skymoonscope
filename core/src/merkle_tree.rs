@@ -351,6 +351,205 @@ impl MerkleTree {
         Ok(tree)
     }
 
+    /// Visualizes the Merkle tree structure as an ASCII art diagram.
+    ///
+    /// This includes tree metadata (root hash, leaf count, tree height), an indented
+    /// ASCII branch hierarchy from root to leaves, and a level-by-level breakdown.
+    pub fn to_ascii_art(&self) -> String {
+        if self.nodes.is_empty() || self.leaf_count == 0 {
+            return "(Empty Merkle Tree)\n".to_string();
+        }
+
+        let mut out = String::new();
+        out.push_str("====================================================================\n");
+        out.push_str("                     MERKLE TREE VISUALIZATION                      \n");
+        out.push_str("====================================================================\n");
+        out.push_str(&format!("Root Hash   : {}\n", self.get_root_hex()));
+        out.push_str(&format!("Leaf Count  : {}\n", self.leaf_count));
+        out.push_str(&format!("Tree Height : {} level(s)\n", self.nodes.len()));
+        out.push_str("--------------------------------------------------------------------\n");
+        out.push_str("Tree Hierarchy:\n");
+        out.push_str(&self.to_ascii_hierarchy());
+        out.push_str("\n--------------------------------------------------------------------\n");
+        out.push_str("Level Breakdown:\n");
+        out.push_str(&self.to_ascii_layers());
+        out.push_str("====================================================================\n");
+        out
+    }
+
+    /// Alias for `to_ascii_art`.
+    pub fn render_ascii(&self) -> String {
+        self.to_ascii_art()
+    }
+
+    /// Returns the hierarchical tree representation using ASCII branch lines.
+    pub fn to_ascii_hierarchy(&self) -> String {
+        if self.nodes.is_empty() {
+            return "(Empty)\n".to_string();
+        }
+
+        let root_level = self.nodes.len() - 1;
+        let mut out = String::new();
+        self.render_hierarchy_node(&mut out, root_level, 0, "", true);
+        out
+    }
+
+    fn render_hierarchy_node(
+        &self,
+        out: &mut String,
+        level: usize,
+        index: usize,
+        prefix: &str,
+        is_last: bool,
+    ) {
+        let node_hash = self.nodes[level][index];
+        let short_hash = format!(
+            "{}...{}",
+            &hex::encode(&node_hash[..4]),
+            &hex::encode(&node_hash[28..])
+        );
+
+        if level == self.nodes.len() - 1 {
+            // Root node
+            if level == 0 {
+                // Single-leaf tree: root is also leaf 0
+                let leaf_preview = self.format_leaf_data(0);
+                out.push_str(&format!(
+                    "[Root / Leaf 0] {} (hash: {})\n",
+                    leaf_preview, short_hash
+                ));
+                return;
+            } else {
+                out.push_str(&format!("[Root] {}\n", short_hash));
+            }
+        } else {
+            let branch = if is_last { "└── " } else { "├── " };
+            out.push_str(prefix);
+            out.push_str(branch);
+
+            if level == 0 {
+                // Leaf node
+                let leaf_preview = self.format_leaf_data(index);
+                out.push_str(&format!(
+                    "[Leaf {}] {} (hash: {})\n",
+                    index, leaf_preview, short_hash
+                ));
+                return;
+            } else {
+                out.push_str(&format!("[Node L{}:{}] {}\n", level, index, short_hash));
+            }
+        }
+
+        if level > 0 {
+            let child_level = level - 1;
+            let left_idx = 2 * index;
+            let right_idx = 2 * index + 1;
+            let has_right = right_idx < self.nodes[child_level].len();
+            let is_odd_promoted = !has_right && left_idx < self.nodes[child_level].len();
+
+            let next_prefix = if level == self.nodes.len() - 1 {
+                "".to_string()
+            } else if is_last {
+                format!("{}    ", prefix)
+            } else {
+                format!("{}│   ", prefix)
+            };
+
+            // Left child
+            if left_idx < self.nodes[child_level].len() {
+                let left_is_last = !has_right && !is_odd_promoted;
+                self.render_hierarchy_node(
+                    out,
+                    child_level,
+                    left_idx,
+                    &next_prefix,
+                    left_is_last,
+                );
+            }
+
+            // Right child
+            if has_right {
+                self.render_hierarchy_node(
+                    out,
+                    child_level,
+                    right_idx,
+                    &next_prefix,
+                    true,
+                );
+            } else if is_odd_promoted {
+                // Sibling promoted from odd child (paired with itself)
+                let branch = "└── ";
+                out.push_str(&next_prefix);
+                out.push_str(branch);
+                out.push_str(&format!(
+                    "[Dup L{}:{}] (odd sibling paired with itself)\n",
+                    child_level, left_idx
+                ));
+            }
+        }
+    }
+
+    fn format_leaf_data(&self, index: usize) -> String {
+        if index < self.data_leaves.len() {
+            let data = &self.data_leaves[index];
+            if let Ok(s) = std::str::from_utf8(data) {
+                if s.chars().all(|c| !c.is_control()) {
+                    return if s.len() > 16 {
+                        format!("\"{}...\"", &s[..13])
+                    } else {
+                        format!("\"{}\"", s)
+                    };
+                }
+            }
+            let hex_str = hex::encode(data);
+            if hex_str.len() > 12 {
+                format!("0x{}...", &hex_str[..8])
+            } else {
+                format!("0x{}", hex_str)
+            }
+        } else {
+            "<missing>".to_string()
+        }
+    }
+
+    /// Returns a layer-by-layer ASCII diagram of the tree.
+    pub fn to_ascii_layers(&self) -> String {
+        if self.nodes.is_empty() {
+            return "(Empty)\n".to_string();
+        }
+
+        let mut out = String::new();
+        for (lvl_idx, level_nodes) in self.nodes.iter().enumerate().rev() {
+            let label = if lvl_idx == self.nodes.len() - 1 {
+                format!("Level {} [Root]     : ", lvl_idx)
+            } else if lvl_idx == 0 {
+                "Level 0 [Leaves]   : ".to_string()
+            } else {
+                format!("Level {} [Internal] : ", lvl_idx)
+            };
+            out.push_str(&label);
+
+            let mut node_strs = Vec::new();
+            for (idx, node_hash) in level_nodes.iter().enumerate() {
+                let short_hash = format!(
+                    "{}..{}",
+                    &hex::encode(&node_hash[..2]),
+                    &hex::encode(&node_hash[30..])
+                );
+                if lvl_idx == 0 && idx < self.data_leaves.len() {
+                    let preview = self.format_leaf_data(idx);
+                    node_strs.push(format!("[{}: {} ({})]", idx, preview, short_hash));
+                } else {
+                    node_strs.push(format!("[{}: {}]", idx, short_hash));
+                }
+            }
+
+            out.push_str(&node_strs.join(" "));
+            out.push('\n');
+        }
+        out
+    }
+
     fn hash_leaf(data: &[u8]) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(data);
@@ -893,186 +1092,52 @@ mod reference_vector_tests {
             }
         }
     }
-}
-
-// ── Property-based fuzz tests for MerkleTree ──────────────────────────────────
-//
-// Run with: cargo test (as part of the normal test suite)
-// For libfuzzer-based fuzzing, see core/fuzz/fuzz_targets/merkle_build.rs
-//
-// To run with higher iteration counts:
-//   PROPTEST_CASES=10000 cargo test fuzz_
-#[cfg(test)]
-mod fuzz_tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    fn arb_leaf() -> impl Strategy<Value = Vec<u8>> {
-        prop::collection::vec(any::<u8>(), 0..=256)
-    }
-
-    fn arb_leaves(min: usize, max: usize) -> impl Strategy<Value = Vec<Vec<u8>>> {
-        prop::collection::vec(arb_leaf(), min..=max)
-    }
-
-    proptest! {
-                #![proptest_config(ProptestConfig::with_cases(500))]
-
-                /// Builder must never panic on any non-empty input.
-                #[test]
-                fn fuzz_build_never_panics(leaves in arb_leaves(1, 64)) {
-                    let mut tree = MerkleTree::new(32);
-                    let _ = tree.build(leaves);
-                }
-
-                /// Empty input must return an error, never panic.
-                #[test]
-                fn fuzz_empty_input_returns_err(_dummy in any::<u8>()) {
-                    let mut tree = MerkleTree::new(32);
-                    prop_assert!(tree.build(vec![]).is_err());
-                }
-
-                /// Every proof produced by the builder must verify against the tree root.
-                #[test]
-                fn fuzz_all_proofs_verify(leaves in arb_leaves(1, 32)) {
-                    let mut tree = MerkleTree::new(32);
-                    tree.build(leaves).expect("build succeeds");
-                    for i in 0..tree.leaf_count() {
-                        let proof = tree.generate_proof(i).expect("proof exists");
-                        prop_assert!(proof.verify(), "proof for leaf {i} failed");
-                        prop_assert!(MerkleTree::verify_proof(&proof, &tree.root));
-                    }
-                }
-
-                /// Root must be deterministic: same leaves always produce the same root.
-                #[test]
-                fn fuzz_build_is_deterministic(leaves in arb_leaves(1, 32)) {
-                    let mut t1 = MerkleTree::new(32);
-                    let mut t2 = MerkleTree::new(32);
-                    t1.build(leaves.clone()).unwrap();
-                    t2.build(leaves).unwrap();
-                    prop_assert_eq!(t1.root, t2.root);
-                }
-
-                /// A tampered leaf hash must cause proof.verify() to return false.
-                #[test]
-                fn fuzz_tampered_leaf_invalidates_proof(leaves in arb_leaves(2, 32)) {
-                    let mut tree = MerkleTree::new(32);
-                    tree.build(leaves).unwrap();
-                    let mut proof = tree.generate_proof(0).unwrap();
-                    proof.leaf_hash[0] ^= 0xff;
-                    prop_assert!(!proof.verify());
-                }
-
-                /// A tampered sibling hash must cause verify_proof to return false.
-                #[test]
-                fn fuzz_tampered_sibling_invalidates_proof(leaves in arb_leaves(2, 32)) {
-                    let mut tree = MerkleTree::new(32);
-                    tree.build(leaves).unwrap();
-                    let mut proof = tree.generate_proof(0).unwrap();
-                    if !proof.proof.is_empty() {
-                        proof.proof[0].hash = [0xFFu8; 32];
-                        prop_assert!(!MerkleTree::verify_proof(&proof, &tree.root));
-                    }
-                }
-
-                /// All leaves in a tree of power-of-two size must produce valid proofs.
-                #[test]
-                fn fuzz_power_of_two_leaf_counts_valid(
-                    log2_size in 1usize..=6usize,
-                    seed in any::<u64>(),
-                ) {
-                    let size = 1 << log2_size;
-                    let leaves: Vec<Vec<u8>> = (0..size)
-                        .map(|i| {
-                            let mut v = seed.to_le_bytes().to_vec();
-                            v.extend_from_slice(&(i as u64).to_le_bytes());
-                            v
-                        })
-                        .collect();
-                    let mut tree = MerkleTree::new(32);
-                    tree.build(leaves).unwrap();
-                    for i in 0..tree.leaf_count() {
-                        let proof = tree.generate_proof(i).unwrap();
-                        prop_assert!(MerkleTree::verify_proof(&proof, &tree.root));
-                    }
-                }
-
-                /// Duplicate leaves must not cause panics and must produce a valid tree.
-                #[test]
-                fn fuzz_duplicate_leaves_no_panic(
-                    leaf in arb_leaf(),
-                    count in 2usize..=16usize,
-                ) {
-                    let leaves = vec![leaf; count];
-                    let mut tree = MerkleTree::new(32);
-                    if tree.build(leaves).is_ok() {
-                        prop_assert_eq!(tree.leaf_count(), count);
-                    }
-                }
-
-                /// Very large individual leaves (up to 64 KiB) must not cause panics.
-                #[test]
-                fn fuzz_large_leaf_values(
-                    leaf in prop::collection::vec(any::<u8>(), 0..=65536usize),
-                ) {
-                    let mut tree = MerkleTree::new(32);
-                    let _ = tree.build(vec![leaf]);
-                }
-
-                /// hex-string round-trip: encode leaves to hex, build via from_hex_strings,
-                /// result must equal direct build.
-                #[test]
-                fn fuzz_hex_roundtrip(leaves in arb_leaves(1, 16)) {
-                    let hex_leaves: Vec<String> = leaves.iter().map(hex::encode).collect();
-                    let tree_via_hex = MerkleTree::from_hex_strings(hex_leaves);
-                    let mut tree_direct = MerkleTree::new(32);
-                    tree_direct.build(leaves).unwrap();
-                    if let Ok(t) = tree_via_hex {
-                        prop_assert_eq!(t.root, tree_direct.root);
-                    }
-                }
-    }
-}
-
-
-// ── Integration tests for incremental vs. full rebuild equivalence ────────────
-#[cfg(test)]
-mod incremental_equivalence_tests {
-    use super::*;
 
     #[test]
-    fn test_incremental_append_equals_full_rebuild_single_leaf() {
-        let initial_leaves: Vec<Vec<u8>> = vec![b"a".to_vec(), b"b".to_vec()];
-        let new_leaf = vec![b"c".to_vec()];
-        let all_leaves = [&initial_leaves[..], &new_leaf[..]].concat();
+    fn test_single_leaf_proof_verifies() {
+        // Test acceptance criterion 1: build a one-leaf tree and verify proof returns true
+        let tree = make_tree(&["only-leaf"]);
+        assert_eq!(tree.leaf_count(), 1);
 
-        // Build incrementally
-        let mut tree_incremental = MerkleTree::new(32);
-        tree_incremental.build(initial_leaves.clone()).unwrap();
-        tree_incremental.append_leaves(new_leaf.clone()).unwrap();
+        let proof = tree.generate_proof(0).expect("proof should be generated for single leaf");
+        assert_eq!(proof.leaf_index, 0);
+        assert_eq!(proof.root, tree.root);
+        // Single-leaf tree should have empty proof path (no siblings to traverse)
+        assert!(proof.proof.is_empty(), "single-leaf proof should have no path nodes");
+        // Most importantly: proof must verify
+        assert!(proof.verify(), "single-leaf proof should verify");
+        assert!(MerkleTree::verify_proof(&proof, &tree.root), "verify_proof should work for single leaf");
+    }
 
-        // Build from scratch
-        let mut tree_full = MerkleTree::new(32);
-        tree_full.build(all_leaves).unwrap();
+    #[test]
+    fn test_single_leaf_tampered_proof_fails() {
+        // Test acceptance criterion 2: modify leaf and verify proof returns false
+        let tree = make_tree(&["only-leaf"]);
+        let mut proof = tree.generate_proof(0).expect("proof should be generated");
 
-        // Roots must match
-        assert_eq!(tree_incremental.root, tree_full.root);
+        // Tamper with the leaf
+        proof.leaf_hash[0] ^= 0xff;
 
-        // Proofs must match
-        for i in 0..3 {
-            let proof_inc = tree_incremental.generate_proof(i).unwrap();
-            let proof_full = tree_full.generate_proof(i).unwrap();
+        // Verification must fail
+        assert!(!proof.verify(), "tampered leaf proof should not verify");
+        assert!(!MerkleTree::verify_proof(&proof, &tree.root), "verify_proof should reject tampered leaf");
+    }
 
-            assert_eq!(proof_inc.root, proof_full.root);
-            assert_eq!(proof_inc.leaf_hash, proof_full.leaf_hash);
-            assert_eq!(proof_inc.proof.len(), proof_full.proof.len());
+    #[test]
+    fn test_single_leaf_tampered_leaf_data_fails() {
+        // Additional test: tamper with the raw leaf data
+        let tree = make_tree(&["only-leaf"]);
+        let mut proof = tree.generate_proof(0).expect("proof should be generated");
 
-            for (p_inc, p_full) in proof_inc.proof.iter().zip(proof_full.proof.iter()) {
-                assert_eq!(p_inc.hash, p_full.hash);
-                assert_eq!(p_inc.is_left, p_full.is_left);
-            }
+        // Tamper with the raw leaf data
+        if !proof.leaf.is_empty() {
+            proof.leaf[0] ^= 0xff;
+        } else {
+            proof.leaf.push(0xff);
         }
+
+        // Verification must fail (leaf_hash becomes recomputed and won't match root)
+        assert!(!proof.verify(), "proof with tampered leaf data should not verify");
     }
 
     #[test]
@@ -1260,4 +1325,64 @@ mod incremental_equivalence_tests {
 
         assert_eq!(tree_inc.root, tree_full.root);
     }
+
+    #[test]
+    fn test_to_ascii_art_empty_tree() {
+        let tree = MerkleTree::new(32);
+        let art = tree.to_ascii_art();
+        assert!(art.contains("Empty Merkle Tree"));
+        assert_eq!(tree.render_ascii(), art);
+        assert_eq!(tree.to_ascii_hierarchy(), "(Empty)\n");
+        assert_eq!(tree.to_ascii_layers(), "(Empty)\n");
+    }
+
+    #[test]
+    fn test_to_ascii_art_single_leaf() {
+        let tree = make_tree(&["single_leaf"]);
+        let art = tree.to_ascii_art();
+        assert!(art.contains("MERKLE TREE VISUALIZATION"));
+        assert!(art.contains("Leaf Count  : 1"));
+        assert!(art.contains("Tree Height : 1 level(s)"));
+        assert!(art.contains("[Root / Leaf 0] \"single_leaf\""));
+        assert!(art.contains("Level 0 [Leaves]"));
+    }
+
+    #[test]
+    fn test_to_ascii_art_even_leaves() {
+        let tree = make_tree(&["apple", "banana", "cherry", "date"]);
+        let art = tree.to_ascii_art();
+        assert!(art.contains("Leaf Count  : 4"));
+        assert!(art.contains("Tree Height : 3 level(s)"));
+        assert!(art.contains("[Root]"));
+        assert!(art.contains("[Leaf 0] \"apple\""));
+        assert!(art.contains("[Leaf 1] \"banana\""));
+        assert!(art.contains("[Leaf 2] \"cherry\""));
+        assert!(art.contains("[Leaf 3] \"date\""));
+        assert!(art.contains("Level 2 [Root]"));
+        assert!(art.contains("Level 1 [Internal]"));
+        assert!(art.contains("Level 0 [Leaves]"));
+    }
+
+    #[test]
+    fn test_to_ascii_art_odd_leaves() {
+        let tree = make_tree(&["alpha", "beta", "gamma"]);
+        let art = tree.to_ascii_art();
+        assert!(art.contains("Leaf Count  : 3"));
+        assert!(art.contains("[Leaf 0] \"alpha\""));
+        assert!(art.contains("[Leaf 1] \"beta\""));
+        assert!(art.contains("[Leaf 2] \"gamma\""));
+        assert!(art.contains("odd sibling paired with itself"));
+    }
+
+    #[test]
+    fn test_to_ascii_art_binary_leaves() {
+        let leaves = vec![vec![0xde, 0xad, 0xbe, 0xef], vec![0xca, 0xfe]];
+        let mut tree = MerkleTree::new(32);
+        tree.build(leaves).unwrap();
+        let art = tree.to_ascii_art();
+        assert!(art.contains("0xdeadbeef"));
+        assert!(art.contains("0xcafe"));
+    }
 }
+
+

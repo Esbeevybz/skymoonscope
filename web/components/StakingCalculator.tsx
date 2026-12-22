@@ -28,6 +28,13 @@ import {
   Percent,
 } from 'lucide-react';
 
+const RECALCULATION_DEBOUNCE_MS = 50;
+const MAX_BASE_APY_PERCENTAGE = 200;
+
+function clampBaseApy(value: number): number {
+  return Number.isFinite(value) ? Math.min(MAX_BASE_APY_PERCENTAGE, Math.max(0, value)) : 0;
+}
+
 export interface StakingCalculatorProps {
   initialDeposit?: number;
   initialDurationMonths?: number;
@@ -46,10 +53,14 @@ export function StakingCalculator({
   onStakeLockWarningChange,
 }: StakingCalculatorProps) {
   const [depositAmount, setDepositAmount] = useState<number>(initialDeposit);
+  const [depositInput, setDepositInput] = useState<string>(String(initialDeposit));
   const [lockDurationMonths, setLockDurationMonths] = useState<number>(() =>
     Math.min(36, Math.max(1, Math.round(initialDurationMonths))),
   );
-  const [baseApyPercentage, setBaseApyPercentage] = useState<number>(initialBaseApy);
+  const [baseApyPercentage, setBaseApyPercentage] = useState<number>(() => clampBaseApy(initialBaseApy));
+  const [baseApyInput, setBaseApyInput] = useState<string>(() => String(clampBaseApy(initialBaseApy)));
+  const [annualInflationInput, setAnnualInflationInput] = useState<string>('3.0');
+  const [inputErrors, setInputErrors] = useState<Record<string, string>>({});
   const [compoundFrequency, setCompoundFrequency] = useState<string>('monthly');
   const [enableTierMultiplier, setEnableTierMultiplier] = useState<boolean>(true);
   const [showTable, setShowTable] = useState<boolean>(false);
@@ -61,28 +72,112 @@ export function StakingCalculator({
   const [baselineIndex, setBaselineIndex] = useState<number>(0);
   const [exportedComparison, setExportedComparison] = useState<boolean>(false);
   const [customScenarioName, setCustomScenarioName] = useState<string>('');
+  const [calculationInputs, setCalculationInputs] = useState(() => ({
+    depositAmount,
+    lockDurationMonths,
+    baseApyPercentage,
+    compoundFrequency,
+    enableTierMultiplier,
+    enableInflationAdjustment,
+    annualInflationRate,
+  }));
 
-  const results = useMemo(() => {
-    return calculateStakingYield({
-      depositAmount,
-      lockDurationMonths,
-      compoundFrequency,
-      baseApyPercentage,
-      enableTierMultiplier,
-      stakeLockWarningThreshold,
-      enableInflationAdjustment,
-      annualInflationRate,
-    });
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      setCalculationInputs({
+        depositAmount,
+        lockDurationMonths,
+        baseApyPercentage,
+        compoundFrequency,
+        enableTierMultiplier,
+        enableInflationAdjustment,
+        annualInflationRate,
+      });
+    }, RECALCULATION_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timeout);
   }, [
     depositAmount,
     lockDurationMonths,
-    compoundFrequency,
     baseApyPercentage,
+    compoundFrequency,
     enableTierMultiplier,
-    stakeLockWarningThreshold,
     enableInflationAdjustment,
     annualInflationRate,
   ]);
+
+  const results = useMemo(() => {
+    return calculateStakingYield({
+      ...calculationInputs,
+      stakeLockWarningThreshold,
+    });
+  }, [
+    calculationInputs,
+    stakeLockWarningThreshold,
+  ]);
+
+  const validationErrors = useMemo(() => {
+    const libErrors = (results as { validationErrors?: string[] }).validationErrors;
+    return Array.isArray(libErrors) ? libErrors : [];
+  }, [results]);
+
+  const allValidationErrors = useMemo(() => {
+    const combined = [...validationErrors];
+    Object.values(inputErrors).forEach((msg) => {
+      if (msg && !combined.includes(msg)) combined.push(msg);
+    });
+    return combined;
+  }, [validationErrors, inputErrors]);
+
+  const handleDepositInputChange = useCallback((raw: string) => {
+    setDepositInput(raw);
+    const parsed = Number(raw);
+    if (raw.trim() === '' || Number.isNaN(parsed)) {
+      setDepositAmount(0);
+      setInputErrors((prev) => ({ ...prev, deposit: 'Deposit amount must be a valid number.' }));
+    } else {
+      setDepositAmount(Math.max(0, parsed));
+      setInputErrors((prev) => {
+        if (!prev.deposit) return prev;
+        const { deposit: _deposit, ...rest } = prev;
+        return rest;
+      });
+    }
+  }, []);
+
+  const handleBaseApyInputChange = useCallback((raw: string) => {
+    const parsed = Number(raw);
+    if (raw.trim() === '' || Number.isNaN(parsed)) {
+      setBaseApyInput(raw);
+      setBaseApyPercentage(0);
+      setInputErrors((prev) => ({ ...prev, baseApy: 'Base APY must be a valid number.' }));
+    } else {
+      const bounded = clampBaseApy(parsed);
+      setBaseApyInput(String(bounded));
+      setBaseApyPercentage(bounded);
+      setInputErrors((prev) => {
+        if (!prev.baseApy) return prev;
+        const { baseApy: _baseApy, ...rest } = prev;
+        return rest;
+      });
+    }
+  }, []);
+
+  const handleAnnualInflationInputChange = useCallback((raw: string) => {
+    setAnnualInflationInput(raw);
+    const parsed = Number(raw);
+    if (raw.trim() === '' || Number.isNaN(parsed)) {
+      setAnnualInflationRate(0);
+      setInputErrors((prev) => ({ ...prev, inflation: 'Inflation rate must be a valid number.' }));
+    } else {
+      setAnnualInflationRate(Math.max(0, parsed));
+      setInputErrors((prev) => {
+        if (!prev.inflation) return prev;
+        const { inflation: _inflation, ...rest } = prev;
+        return rest;
+      });
+    }
+  }, []);
 
   useEffect(() => {
     if (onStakeLockWarningChange) {
@@ -107,10 +202,14 @@ export function StakingCalculator({
 
   const handleApplyScenario = useCallback((scenario: StakingScenario) => {
     setDepositAmount(scenario.depositAmount);
+    setDepositInput(String(scenario.depositAmount));
     setLockDurationMonths(scenario.lockDurationMonths);
-    setBaseApyPercentage(scenario.baseApyPercentage);
+    const baseApy = clampBaseApy(scenario.baseApyPercentage);
+    setBaseApyPercentage(baseApy);
+    setBaseApyInput(String(baseApy));
     setCompoundFrequency(scenario.compoundFrequency);
     setEnableTierMultiplier(scenario.enableTierMultiplier);
+    setInputErrors({});
   }, []);
 
   const handleSaveCurrentAsScenario = useCallback(() => {
@@ -215,19 +314,38 @@ export function StakingCalculator({
                   type="number"
                   min="0"
                   max="1000000"
-                  value={depositAmount}
-                  onChange={(e) => setDepositAmount(Math.max(0, Number(e.target.value)))}
-                  className="w-28 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-right font-mono text-slate-100 focus:border-cyan-400 focus:outline-none"
+                  value={depositInput}
+                  aria-invalid={Boolean(inputErrors.deposit)}
+                  onChange={(e) => handleDepositInputChange(e.target.value)}
+                  className={`w-28 rounded border bg-slate-950 px-2 py-0.5 text-right font-mono text-slate-100 focus:outline-none ${
+                    inputErrors.deposit
+                      ? 'border-rose-500 focus:border-rose-400'
+                      : 'border-slate-700 focus:border-cyan-400'
+                  }`}
                 />
               </div>
             </div>
+            {inputErrors.deposit && (
+              <p role="alert" className="text-xs font-medium text-rose-400">
+                {inputErrors.deposit}
+              </p>
+            )}
             <input
               type="range"
               min="10"
               max="100000"
               step="50"
-              value={depositAmount}
-              onChange={(e) => setDepositAmount(Number(e.target.value))}
+              value={Number.isFinite(depositAmount) ? depositAmount : 0}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setDepositAmount(next);
+                setDepositInput(String(next));
+                setInputErrors((prev) => {
+                  if (!prev.deposit) return prev;
+                  const { deposit: _deposit, ...rest } = prev;
+                  return rest;
+                });
+              }}
               className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-cyan-400"
             />
             {/* Quick Amount Presets */}
@@ -236,7 +354,15 @@ export function StakingCalculator({
                 <button
                   key={amt}
                   type="button"
-                  onClick={() => setDepositAmount(amt)}
+                  onClick={() => {
+                    setDepositAmount(amt);
+                    setDepositInput(String(amt));
+                    setInputErrors((prev) => {
+                      if (!prev.deposit) return prev;
+                      const { deposit: _deposit, ...rest } = prev;
+                      return rest;
+                    });
+                  }}
                   className={`rounded px-2.5 py-1 text-xs font-medium transition ${
                     depositAmount === amt
                       ? 'bg-cyan-500 text-slate-950 font-semibold'
@@ -311,22 +437,46 @@ export function StakingCalculator({
                   id="base-apy-input"
                   type="number"
                   min="0"
-                  max="100"
+                  max={MAX_BASE_APY_PERCENTAGE}
                   step="0.1"
-                  value={baseApyPercentage}
-                  onChange={(e) => setBaseApyPercentage(Math.max(0, Number(e.target.value)))}
-                  className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-right font-mono text-slate-100 focus:border-cyan-400 focus:outline-none"
+                  value={baseApyInput}
+                  aria-invalid={Boolean(inputErrors.baseApy)}
+                  onChange={(e) => handleBaseApyInputChange(e.target.value)}
+                  className={`w-20 rounded border bg-slate-950 px-2 py-0.5 text-right font-mono text-slate-100 focus:outline-none ${
+                    inputErrors.baseApy
+                      ? 'border-rose-500 focus:border-rose-400'
+                      : 'border-slate-700 focus:border-cyan-400'
+                  }`}
                 />
                 <span>%</span>
               </div>
             </div>
+            {inputErrors.baseApy && (
+              <p role="alert" className="text-xs font-medium text-rose-400">
+                {inputErrors.baseApy}
+              </p>
+            )}
+            {baseApyPercentage > 100 && (
+              <p role="status" aria-live="polite" className="text-xs font-medium text-amber-300">
+                APY above 100% is unusually high and may not be sustainable.
+              </p>
+            )}
             <input
               type="range"
-              min="1"
-              max="50"
+              min="0"
+              max={MAX_BASE_APY_PERCENTAGE}
               step="0.5"
-              value={baseApyPercentage}
-              onChange={(e) => setBaseApyPercentage(Number(e.target.value))}
+              value={Number.isFinite(baseApyPercentage) ? baseApyPercentage : 0}
+              onChange={(e) => {
+                const next = clampBaseApy(Number(e.target.value));
+                setBaseApyPercentage(next);
+                setBaseApyInput(String(next));
+                setInputErrors((prev) => {
+                  if (!prev.baseApy) return prev;
+                  const { baseApy: _baseApy, ...rest } = prev;
+                  return rest;
+                });
+              }}
               className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-cyan-400"
             />
           </div>
@@ -436,20 +586,39 @@ export function StakingCalculator({
                       min="0"
                       max="30"
                       step="0.1"
-                      value={annualInflationRate}
-                      onChange={(e) => setAnnualInflationRate(Math.max(0, Number(e.target.value)))}
-                      className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-right font-mono text-slate-100 focus:border-amber-400 focus:outline-none"
+                      value={annualInflationInput}
+                      aria-invalid={Boolean(inputErrors.inflation)}
+                      onChange={(e) => handleAnnualInflationInputChange(e.target.value)}
+                      className={`w-16 rounded border bg-slate-950 px-2 py-0.5 text-right font-mono text-slate-100 focus:outline-none ${
+                        inputErrors.inflation
+                          ? 'border-rose-500 focus:border-rose-400'
+                          : 'border-slate-700 focus:border-amber-400'
+                      }`}
                     />
                     <span>%</span>
                   </div>
                 </div>
+                {inputErrors.inflation && (
+                  <p role="alert" className="text-xs font-medium text-rose-400">
+                    {inputErrors.inflation}
+                  </p>
+                )}
                 <input
                   type="range"
                   min="0"
                   max="15"
                   step="0.25"
-                  value={annualInflationRate}
-                  onChange={(e) => setAnnualInflationRate(Number(e.target.value))}
+                  value={Number.isFinite(annualInflationRate) ? annualInflationRate : 0}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setAnnualInflationRate(next);
+                    setAnnualInflationInput(String(next));
+                    setInputErrors((prev) => {
+                      if (!prev.inflation) return prev;
+                      const { inflation: _inflation, ...rest } = prev;
+                      return rest;
+                    });
+                  }}
                   className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-amber-400"
                 />
                 <div className="flex flex-wrap gap-1 pt-1">
@@ -462,7 +631,15 @@ export function StakingCalculator({
                     <button
                       key={preset.rate}
                       type="button"
-                      onClick={() => setAnnualInflationRate(preset.rate)}
+                      onClick={() => {
+                        setAnnualInflationRate(preset.rate);
+                        setAnnualInflationInput(String(preset.rate));
+                        setInputErrors((prev) => {
+                          if (!prev.inflation) return prev;
+                          const { inflation: _inflation, ...rest } = prev;
+                          return rest;
+                        });
+                      }}
                       className={`rounded px-2 py-0.5 text-[11px] font-medium transition ${
                         annualInflationRate === preset.rate
                           ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
@@ -482,6 +659,18 @@ export function StakingCalculator({
         <div className="flex flex-col justify-between space-y-4 lg:col-span-5">
           {/* Main Projection Cards */}
           <div className="grid gap-3">
+            {allValidationErrors.length > 0 && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/30 bg-rose-950/40 p-3 text-xs text-rose-300 flex items-start gap-2"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-rose-200">Invalid input: </span>
+                  {allValidationErrors.join(' ')}
+                </div>
+              </div>
+            )}
             {enableInflationAdjustment && results.isNegativeRealReturn && (
               <div className="rounded-xl border border-rose-500/30 bg-rose-950/40 p-3 text-xs text-rose-300 flex items-start gap-2">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />

@@ -62,7 +62,7 @@ test('validateWasmModule: rejects an empty file', () => {
 test('validateWasmModule: rejects a non-WASM file', () => {
   const report = validateWasmModule(Buffer.from('this is definitely not wasm'));
   assert.equal(report.valid, false);
-  assert.match(report.errors[0], /magic number/i);
+  assert.equal(report.errors[0], 'File is not a valid WebAssembly binary.');
 });
 
 test('validateWasmModule: rejects an unsupported binary version', () => {
