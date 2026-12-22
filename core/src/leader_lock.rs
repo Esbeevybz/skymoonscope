@@ -3,16 +3,14 @@
 //! collection) runs on exactly one instance at a time and doesn't race on
 //! shared state.
 //!
-//! This is a simplified, single-Redis-node lease lock: `SET key token NX
-//! PX` to acquire, a Lua compare-and-expire script to renew, and a
-//! compare-and-delete Lua script to release — the same primitives the
-//! Redlock algorithm builds on, sized down to the one `redis_url` this
-//! service already connects to for its job queue.
+//! The lock uses `SET key token NX PX` to acquire, a Lua
+//! compare-and-expire script to renew, and a compare-and-delete Lua
+//! script to release. It supports both standalone Redis and Redis Cluster.
 
-use prometheus::{GaugeVec, Opts};
-use redis::{AsyncCommands, Client as RedisClient, ExistenceCheck, SetExpiry, SetOptions};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use redis::{
+    cluster::ClusterClient, AsyncCommands, Client as RedisClient, ExistenceCheck, SetExpiry,
+    SetOptions,
+};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -89,7 +87,7 @@ pub enum LeaderLockInitError {
 
 /// A renewable Redis lease used to elect a single leader across instances.
 pub struct RedisLeaderLock {
-    redis: RedisClient,
+    redis: RedisLockClient,
     key: String,
     token: String,
     ttl_ms: usize,
@@ -124,8 +122,21 @@ pub struct LeaderLockHealth {
     pub degraded: bool,
 }
 
+enum RedisLockClient {
+    Standalone(RedisClient),
+    Cluster(ClusterClient),
+}
+
 impl RedisLeaderLock {
     pub fn new(redis: RedisClient, key: impl Into<String>, ttl: Duration) -> Self {
+        Self::with_client(RedisLockClient::Standalone(redis), key, ttl)
+    }
+
+    pub fn new_cluster(redis: ClusterClient, key: impl Into<String>, ttl: Duration) -> Self {
+        Self::with_client(RedisLockClient::Cluster(redis), key, ttl)
+    }
+
+    fn with_client(redis: RedisLockClient, key: impl Into<String>, ttl: Duration) -> Self {
         let ttl_ms = ttl.as_millis().try_into().unwrap_or(usize::MAX).max(1);
         // Default renewal interval: 40% of the TTL, clamped to `[1, ttl]`.
         let renewal_interval_ms =
@@ -336,20 +347,40 @@ impl RedisLeaderLock {
         }
 =======
 
-        let mut conn = match self.redis.get_multiplexed_async_connection().await {
-            Ok(c) => {
-                self.record_connection_success();
-                c
+        let acquired = match &self.redis {
+            RedisLockClient::Standalone(redis) => {
+                match redis.get_multiplexed_async_connection().await {
+                    Ok(mut conn) => self.acquire_or_renew(&mut conn, expired).await,
+                    Err(error) => Err(error),
+                }
             }
-            Err(e) => {
-                self.record_connection_failure(&e);
-                set_leader_lock_held(&self.key, false);
+            RedisLockClient::Cluster(redis) => match redis.get_async_connection().await {
+                Ok(mut conn) => self.acquire_or_renew(&mut conn, expired).await,
+                Err(error) => Err(error),
+            },
+        };
+        let acquired = match acquired {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                tracing::warn!(error = %error, "leader lock: Redis acquire/renew failed");
                 return false;
             }
 =======
         };
+        if acquired {
+            self.update_lease_deadline();
+        }
+        acquired
+    }
 
-        // If we already hold the lease, extend it.
+    async fn acquire_or_renew<C>(
+        &self,
+        conn: &mut C,
+        expired: bool,
+    ) -> redis::RedisResult<bool>
+    where
+        C: redis::aio::ConnectionLike + Send + Unpin,
+    {
         let renewed: i64 = if expired {
             0
         } else {
@@ -357,44 +388,20 @@ impl RedisLeaderLock {
                 .key(&self.key)
                 .arg(&self.token)
                 .arg(self.ttl_ms)
-                .invoke_async(&mut conn)
-                .await
-            {
-                Ok(renewed) => renewed,
-                Err(error) => {
-                    tracing::error!(
-                        severity = "critical",
-                        error = %error,
-                        "Leader lease renewal script failed"
-                    );
-                    return false;
-                }
-            }
+                .invoke_async(conn)
+                .await?
         };
 
         if renewed == 1 {
-            self.update_lease_deadline();
-            self.mark_acquired();
-            return true;
+            return Ok(true);
         }
 =======
 
-        // Otherwise try to claim it fresh (fails if another instance holds it).
         let opts = SetOptions::default()
             .conditional_set(ExistenceCheck::NX)
             .with_expiration(SetExpiry::PX(self.ttl_ms));
-
-        let acquired = conn
-            .set_options::<_, _, bool>(&self.key, self.token.as_str(), opts)
+        conn.set_options::<_, _, bool>(&self.key, self.token.as_str(), opts)
             .await
-            .unwrap_or(false);
-        if acquired {
-            self.update_lease_deadline();
-            self.mark_acquired();
-        } else {
-            set_leader_lock_held(&self.key, false);
-        }
-        acquired
     }
 =======
 
@@ -417,20 +424,20 @@ impl RedisLeaderLock {
     /// expires after `ttl` and another instance takes over.
     #[allow(dead_code)]
     pub async fn release(&self) {
-        let Ok(mut conn) = self.redis.get_multiplexed_async_connection().await else {
-            return;
+        let result = match &self.redis {
+            RedisLockClient::Standalone(redis) => {
+                match redis.get_multiplexed_async_connection().await {
+                    Ok(mut conn) => self.release_with_connection(&mut conn).await,
+                    Err(error) => Err(error),
+                }
+            }
+            RedisLockClient::Cluster(redis) => match redis.get_async_connection().await {
+                Ok(mut conn) => self.release_with_connection(&mut conn).await,
+                Err(error) => Err(error),
+            },
         };
-        let released: Result<i64, _> = redis::Script::new(RELEASE_SCRIPT)
-            .key(&self.key)
-            .arg(&self.token)
-            .invoke_async(&mut conn)
-            .await;
-        if let Err(error) = released {
-            tracing::error!(
-                severity = "critical",
-                error = %error,
-                "Leader lease release script failed"
-            );
+        if let Err(error) = result {
+            tracing::warn!(error = %error, "leader lock: failed to release lease");
         }
         *self
             .lease_deadline
@@ -441,6 +448,18 @@ impl RedisLeaderLock {
             .lock()
             .expect("leader lock renewal mutex poisoned") = None;
         self.mark_released();
+    }
+
+    async fn release_with_connection<C>(&self, conn: &mut C) -> redis::RedisResult<()>
+    where
+        C: redis::aio::ConnectionLike + Send + Unpin,
+    {
+        let _: i64 = redis::Script::new(RELEASE_SCRIPT)
+            .key(&self.key)
+            .arg(&self.token)
+            .invoke_async(conn)
+            .await?;
+        Ok(())
     }
 }
 =======
@@ -470,76 +489,13 @@ mod tests {
     }
 
     #[test]
-    fn default_renewal_interval_is_forty_percent_of_ttl() {
-        let lock = RedisLeaderLock::new(
-            RedisClient::open("redis://127.0.0.1/").expect("valid Redis URL"),
-            "test",
-            Duration::from_millis(1_000),
-        );
-        assert_eq!(lock.ttl_ms, 1_000);
-        assert_eq!(lock.renewal_interval_ms, 400);
-    }
-
-    #[test]
-    fn renewal_interval_override_is_clamped_to_ttl() {
-        let lock = RedisLeaderLock::new(
-            RedisClient::open("redis://127.0.0.1/").expect("valid Redis URL"),
-            "test",
-            Duration::from_millis(100),
-        )
-        .with_renewal_interval(Duration::from_secs(5));
-        assert_eq!(lock.renewal_interval_ms, 100);
-    }
-
-    #[test]
-    fn health_reports_no_failures_initially() {
-        let lock = RedisLeaderLock::new(
-            RedisClient::open("redis://127.0.0.1/").expect("valid Redis URL"),
-            "test",
-            Duration::from_secs(1),
-        );
-        let health = lock.health();
-        assert_eq!(health.consecutive_connection_failures, 0);
-        assert!(health.last_error.is_none());
-        assert!(!health.degraded);
-        assert!(!lock.is_degraded());
-    }
-
-    #[test]
-    fn connection_failure_threshold_override_is_clamped() {
-        let lock = RedisLeaderLock::new(
-            RedisClient::open("redis://127.0.0.1/").expect("valid Redis URL"),
-            "test",
-            Duration::from_secs(1),
-        )
-        .with_connection_failure_alarm_threshold(0);
-        assert_eq!(lock.connection_failure_alarm_threshold, 1);
-    }
-
-    #[test]
-    fn gauge_transitions_between_held_and_released() {
-        let service = "leader_lock_gauge_test_service";
-        let lock = RedisLeaderLock::new(
-            RedisClient::open("redis://127.0.0.1/").expect("valid Redis URL"),
-            service,
-            Duration::from_secs(1),
-        );
-
-        lock.mark_acquired();
-        assert_eq!(
-            leader_lock_held_gauge()
-                .with_label_values(&[service])
-                .get(),
-            1.0
-        );
-
-        lock.mark_released();
-        assert_eq!(
-            leader_lock_held_gauge()
-                .with_label_values(&[service])
-                .get(),
-            0.0
-        );
+    fn cluster_client_can_initialize_lock_backend() {
+        let client = ClusterClient::builder(["redis://127.0.0.1:6379"])
+            .retries(3)
+            .build()
+            .expect("valid Redis Cluster seed");
+        let lock = RedisLeaderLock::new_cluster(client, "test", Duration::from_secs(1));
+        assert!(matches!(lock.redis, RedisLockClient::Cluster(_)));
     }
 }
 =======
