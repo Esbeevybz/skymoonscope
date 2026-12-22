@@ -117,6 +117,7 @@ impl FeeCollector {
         let sample = self.fetch_ledger_fee_data(latest_sequence).await?;
 
         // Store in database
+        validate_fee_sample(&sample)?;
         self.store
             .upsert_ledger_sample(&sample)
             .await
@@ -312,6 +313,14 @@ impl FeeCollector {
         for tx in transactions {
             if let Some(fee_charged) = tx["feeCharged"].as_str() {
                 if let Ok(fee) = fee_charged.parse::<i64>() {
+                    if fee <= 0 {
+                        tracing::warn!(
+                            ledger = sequence,
+                            fee_amount = fee,
+                            "Ignoring transaction with non-positive fee amount"
+                        );
+                        continue;
+                    }
                     total_fee_charged += fee;
                     max_fee = max_fee.max(fee);
                     tx_count += 1;
@@ -385,6 +394,24 @@ impl FeeCollector {
     }
 }
 
+fn validate_fee_sample(sample: &LedgerFeeSample) -> Result<(), FeeCollectorError> {
+    for (field, amount) in [("base_fee", sample.base_fee), ("max_fee", sample.max_fee)] {
+        if amount <= 0 {
+            tracing::warn!(
+                ledger = sample.ledger_sequence,
+                fee_field = field,
+                fee_amount = amount,
+                "Rejecting fee record with non-positive fee amount"
+            );
+            return Err(FeeCollectorError::ParseError(format!(
+                "{field} must be positive, got {amount}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +422,26 @@ mod tests {
         assert_eq!(config.collection_interval_secs, 5);
         assert_eq!(config.batch_size, 10);
         assert_eq!(config.request_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn non_positive_fee_amounts_are_rejected() {
+        for amount in [-1, 0] {
+            let sample = LedgerFeeSample {
+                ledger_sequence: 1,
+                collected_at: Utc::now(),
+                base_reserve: 0,
+                base_fee: amount,
+                max_fee: amount,
+                fee_charged: 0,
+                transaction_count: 0,
+                ledger_close_time: Utc::now(),
+            };
+
+            assert!(matches!(
+                validate_fee_sample(&sample),
+                Err(FeeCollectorError::ParseError(_))
+            ));
+        }
     }
 }
