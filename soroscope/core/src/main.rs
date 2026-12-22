@@ -1953,9 +1953,10 @@ async fn main() {
 
     let auth_state = Arc::new(auth::AuthState::new(
         config.jwt_private_key.clone(),
-        None,
+        sep10_seed_from_env(),
         config.network_passphrase.clone(),
         config.emergency_verification_paused,
+        &config.redis_url,
     ));
     tracing::info!(
         "SEP-10 server account: {}",
@@ -2110,6 +2111,30 @@ async fn main() {
         });
     } else {
         tracing::info!("Fee market analysis is disabled");
+    }
+
+    fn sep10_seed_from_env() -> Option<[u8; 32]> {
+        match std::env::var("SEP10_SEED_HEX") {
+            Ok(encoded) => {
+                let bytes = hex::decode(encoded.trim())
+                    .expect("SEP10_SEED_HEX must be 64 hexadecimal characters");
+                Some(
+                    bytes
+                        .try_into()
+                        .unwrap_or_else(|_| panic!("SEP10_SEED_HEX must decode to exactly 32 bytes")),
+                )
+            }
+            Err(std::env::VarError::NotPresent) => {
+                let environment = std::env::var("APP_ENV")
+                    .or_else(|_| std::env::var("ENVIRONMENT"))
+                    .unwrap_or_default();
+                if environment.eq_ignore_ascii_case("production") {
+                    panic!("SEP10_SEED_HEX must be configured in production");
+                }
+                None
+            }
+            Err(error) => panic!("Failed to read SEP10_SEED_HEX: {error}"),
+        }
     }
 
     // ── Persistent Cache Setup (L2) ─────────────────────────────────────
@@ -2357,9 +2382,11 @@ mod tests {
             simulation_timeout: std::time::Duration::from_secs(30),
         });
         let auth_state = Arc::new(auth::AuthState::new(
-            "test-secret".to_string(),
+            None,
             None,
             "Test SDF Network ; September 2015".to_string(),
+            false,
+            "redis://127.0.0.1:6379",
         ));
         let protected = Router::new()
             .route("/analyze/wasm/profile", post(analyze_wasm_profile))

@@ -350,19 +350,33 @@ impl FeeCollector {
         &self,
         sample: &LedgerFeeSample,
     ) -> Result<(), FeeCollectorError> {
+        self.persist_sample_with_fencing(sample, None).await
+    }
+
+    async fn persist_sample_with_fencing(
+        &self,
+        sample: &LedgerFeeSample,
+        fencing_token: Option<u64>,
+    ) -> Result<(), FeeCollectorError> {
         let store = Arc::clone(&self.store);
         let ledger = sample.ledger_sequence;
         let mut attempt = 0usize;
 
         let outcome = retry_with_backoff(&self.write_policy, || {
             let store = Arc::clone(&store);
+            let fencing_token = fencing_token;
             attempt += 1;
             let attempt_no = attempt;
             async move {
-                store
-                    .upsert_ledger_sample(sample)
-                    .await
-                    .map_err(|e| e.to_string())
+                let result = match fencing_token {
+                    Some(token) => {
+                        store
+                            .upsert_ledger_sample_fenced(sample, "fee_collector", token)
+                            .await
+                    }
+                    None => store.upsert_ledger_sample(sample).await,
+                };
+                result.map_err(|e| e.to_string())
             }
         })
         .await;
@@ -382,7 +396,8 @@ impl FeeCollector {
                     error = %error,
                     "Fee record DB write failed after all retries; dead-lettering"
                 );
-                self.enqueue_dead_letter(sample, attempts, &error).await;
+                self.enqueue_dead_letter(sample, attempts, &error, fencing_token)
+                    .await;
                 Err(FeeCollectorError::StoreError(error))
             }
         }
@@ -406,6 +421,7 @@ impl FeeCollector {
         sample: &LedgerFeeSample,
         attempts: usize,
         last_error: &str,
+        fencing_token: Option<u64>,
     ) {
         let record = DeadLetterRecord {
             sample: sample.clone(),
@@ -437,7 +453,7 @@ impl FeeCollector {
 
         for record in overflowed {
             self.dead_letters_dropped.fetch_add(1, Ordering::Relaxed);
-            self.persist_dead_letter(&record).await;
+            self.persist_dead_letter(&record, fencing_token).await;
         }
 
         let consecutive = self
@@ -455,18 +471,34 @@ impl FeeCollector {
     /// Write an overflowed dead-letter record through to the durable store so it
     /// can be replayed later. Best-effort: if the store is also unavailable the
     /// failure is logged, since there is no other durable place to put it.
-    async fn persist_dead_letter(&self, record: &DeadLetterRecord) {
-        match self
-            .store
-            .insert_dead_letter_record(
-                &record.sample,
-                record.attempts,
-                &record.last_error,
-                record.enqueued_at,
-                Utc::now(),
-            )
-            .await
-        {
+    async fn persist_dead_letter(&self, record: &DeadLetterRecord, fencing_token: Option<u64>) {
+        let result = match fencing_token {
+            Some(token) => {
+                self.store
+                    .insert_dead_letter_record_fenced(
+                        &record.sample,
+                        record.attempts,
+                        &record.last_error,
+                        record.enqueued_at,
+                        Utc::now(),
+                        "fee_collector",
+                        token,
+                    )
+                    .await
+            }
+            None => {
+                self.store
+                    .insert_dead_letter_record(
+                        &record.sample,
+                        record.attempts,
+                        &record.last_error,
+                        record.enqueued_at,
+                        Utc::now(),
+                    )
+                    .await
+            }
+        };
+        match result {
             Ok(id) => {
                 tracing::warn!(
                     ledger = record.sample.ledger_sequence,
@@ -618,8 +650,35 @@ impl FeeCollector {
                         continue;
                     }
 
+                    let Some(fencing_token) = self.leader_lock.fencing_token() else {
+                        tracing::warn!("leader lease has no valid fencing token; skipping cycle");
+                        continue;
+                    };
+                    match self
+                        .store
+                        .advance_leader_fencing_token("fee_collector", fencing_token)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                fencing_token,
+                                "stale leader fencing token; skipping fee collection"
+                            );
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                fencing_token,
+                                error = %error,
+                                "failed to register leader fencing token; skipping fee collection"
+                            );
+                            continue;
+                        }
+                    }
+
                     let started_at = Instant::now();
-                    let result = self.collect_latest_fees().await;
+                    let result = self.collect_latest_fees(fencing_token).await;
                     self.metrics
                         .indexing_latency_seconds
                         .with_label_values(&["fee_collector"])
@@ -649,7 +708,7 @@ impl FeeCollector {
     /// Collect fee data from the latest ledger. Returns `true` when a new
     /// ledger's fee sample was fetched and persisted, `false` when there was
     /// nothing new to collect.
-    async fn collect_latest_fees(&self) -> Result<bool, FeeCollectorError> {
+    async fn collect_latest_fees(&self, fencing_token: u64) -> Result<bool, FeeCollectorError> {
         // Get latest ledger sequence
         let latest_sequence = self.get_latest_ledger_sequence().await?;
 
@@ -688,7 +747,10 @@ impl FeeCollector {
             for seq in start..=end {
                 match self.fetch_ledger_fee_data(seq).await {
                     Ok(sample) => {
-                        if let Err(e) = self.persist_sample_with_retry(&sample).await {
+                        if let Err(e) = self
+                            .persist_sample_with_fencing(&sample, Some(fencing_token))
+                            .await
+                        {
                             tracing::error!(
                                 ledger = seq,
                                 error = %e,
@@ -717,7 +779,8 @@ impl FeeCollector {
 
         // Store in database, retrying transient failures and dead-lettering
         // records that still fail so no fee sample is silently dropped.
-        self.persist_sample_with_retry(&sample).await?;
+        self.persist_sample_with_fencing(&sample, Some(fencing_token))
+            .await?;
 
         // Update last collected sequence
         self.last_collected_sequence

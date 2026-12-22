@@ -162,6 +162,15 @@ impl CrossChainVerifier {
     pub fn update_root(env: Env, block_height: u32, new_root: BytesN<32>) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
+        if env
+            .storage()
+            .persistent()
+            .get::<_, BytesN<32>>(&DataKey::StateRoot(block_height))
+            .as_ref()
+            == Some(&new_root)
+        {
+            panic!("State root already submitted");
+        }
         env.storage()
             .persistent()
             .set(&DataKey::StateRoot(block_height), &new_root);

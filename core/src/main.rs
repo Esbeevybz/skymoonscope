@@ -1483,7 +1483,7 @@ async fn analyze_wasm(
             .rpc_error_count_total
             .with_label_values(&["/analyze/wasm", "wasm_profile_error"])
             .inc();
-        AppError::Internal(format!("Contract profiling failed: {}", e))
+        AppError::from(e)
     })?;
     state
         .metrics
@@ -1681,7 +1681,7 @@ async fn analyze_wasm_profile(
         ))
     })?
     .map_err(|e| AppError::Internal(format!("Profiling task panicked: {}", e)))?
-    .map_err(|e| AppError::BadRequest(format!("Profiling failed: {}", e)))?;
+    .map_err(AppError::from)?;
 
     let (resources, profile) = result;
     let response = ProfileResponse { profile, resources };

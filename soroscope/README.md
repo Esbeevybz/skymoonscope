@@ -50,6 +50,10 @@ RUST_LOG=info cargo run -p soroscope-core
 
 The server listens on `http://localhost:8080` by default.
 
+### SEP-10 challenge persistence
+
+The server stores pending authentication challenges in Redis for 300 seconds. Configure `REDIS_URL` to a shared Redis instance and set `SEP10_SEED_HEX` to the same 64-character hex-encoded signing seed on every server instance and across restarts. Production startup requires `SEP10_SEED_HEX`; without a stable seed, previously issued challenge transactions cannot be verified after a restart.
+
 ### Merkle Tree Utility
 
 The core crate includes an off-chain Merkle Tree utility (`core/src/merkle_tree.rs`) for building binary Merkle trees and generating inclusion proofs compatible with the `cross_chain_verifier` contract.

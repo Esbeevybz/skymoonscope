@@ -39,8 +39,12 @@ impl MockContractState {
     }
 
     /// Post a root at a block height (admin operation)
-    fn update_root(&mut self, block_height: u32, root: [u8; 32]) {
+    fn update_root(&mut self, block_height: u32, root: [u8; 32]) -> Result<(), &'static str> {
+        if self.roots.get(&block_height) == Some(&root) {
+            return Err("State root already submitted");
+        }
         self.roots.insert(block_height, root);
+        Ok(())
     }
 
     /// Retrieve a previously posted root
@@ -86,7 +90,9 @@ fn test_relayer_pipeline_build_post_verify() {
     // Stage 2: Post root on-chain (simulated)
     let block_height = 1000u32;
     let mut contract_state = MockContractState::new();
-    contract_state.update_root(block_height, tree.root);
+    contract_state
+        .update_root(block_height, tree.root)
+        .expect("root submission succeeds");
 
     // Verify root was posted
     assert_eq!(contract_state.get_root(block_height), Some(tree.root));
@@ -106,6 +112,22 @@ fn test_relayer_pipeline_build_post_verify() {
 }
 
 #[test]
+fn test_relayer_rejects_duplicate_root_submission() {
+    let mut tree = MerkleTree::new(32);
+    tree.build(vec![b"message_0".to_vec(), b"message_1".to_vec()])
+        .expect("tree builds");
+
+    let mut contract_state = MockContractState::new();
+    contract_state
+        .update_root(1000, tree.root)
+        .expect("first root submission succeeds");
+    assert_eq!(
+        contract_state.update_root(1000, tree.root),
+        Err("State root already submitted")
+    );
+}
+
+#[test]
 fn test_relayer_pipeline_with_power_of_two_leaves() {
     // Test with 2, 4, 8, 16 leaves (perfect trees)
     for leaf_count in [2, 4, 8, 16] {
@@ -117,7 +139,9 @@ fn test_relayer_pipeline_with_power_of_two_leaves() {
         tree.build(leaves).expect("tree builds");
 
         let mut contract_state = MockContractState::new();
-        contract_state.update_root(leaf_count as u32, tree.root);
+        contract_state
+            .update_root(leaf_count as u32, tree.root)
+            .expect("root submission succeeds");
 
         for leaf_index in 0..leaf_count {
             let proof = tree.generate_proof(leaf_index).expect("proof generates");
@@ -138,7 +162,9 @@ fn test_relayer_pipeline_with_odd_leaf_counts() {
         tree.build(leaves).expect("tree builds");
 
         let mut contract_state = MockContractState::new();
-        contract_state.update_root(leaf_count as u32, tree.root);
+        contract_state
+            .update_root(leaf_count as u32, tree.root)
+            .expect("root submission succeeds");
 
         for leaf_index in 0..leaf_count {
             let proof = tree.generate_proof(leaf_index).expect("proof generates");
@@ -162,7 +188,9 @@ fn test_replay_protection_message_hash() {
     tree.build(leaves).expect("tree builds");
 
     let mut contract_state = MockContractState::new();
-    contract_state.update_root(100, tree.root);
+    contract_state
+        .update_root(100, tree.root)
+        .expect("root submission succeeds");
 
     let proof = tree.generate_proof(0).expect("proof generates");
     let message_hash = proof.leaf_hash;
@@ -182,7 +210,9 @@ fn test_replay_protection_nonce() {
     tree.build(leaves).expect("tree builds");
 
     let mut contract_state = MockContractState::new();
-    contract_state.update_root(200, tree.root);
+    contract_state
+        .update_root(200, tree.root)
+        .expect("root submission succeeds");
 
     let nonce_1 = 1001u64;
     let nonce_2 = 1002u64;
@@ -215,7 +245,9 @@ fn test_batch_verification_all_valid() {
 
     let block_height = 300u32;
     let mut contract_state = MockContractState::new();
-    contract_state.update_root(block_height, tree.root);
+    contract_state
+        .update_root(block_height, tree.root)
+        .expect("root submission succeeds");
 
     // Verify all leaves
     let mut verified_count = 0;
@@ -240,7 +272,9 @@ fn test_batch_verification_with_replay() {
     tree.build(leaves).expect("tree builds");
 
     let mut contract_state = MockContractState::new();
-    contract_state.update_root(400, tree.root);
+    contract_state
+        .update_root(400, tree.root)
+        .expect("root submission succeeds");
 
     let mut verified_count = 0;
     let mut replayed_count = 0;
@@ -457,13 +491,17 @@ fn test_multiple_root_versions() {
     let leaves_v1 = vec![b"msg1".to_vec(), b"msg2".to_vec()];
     let mut tree_v1 = MerkleTree::new(32);
     tree_v1.build(leaves_v1).expect("tree builds");
-    contract_state.update_root(100, tree_v1.root);
+    contract_state
+        .update_root(100, tree_v1.root)
+        .expect("root submission succeeds");
 
     // Post root v2 at block 200
     let leaves_v2 = vec![b"msg1".to_vec(), b"msg2".to_vec(), b"msg3".to_vec()];
     let mut tree_v2 = MerkleTree::new(32);
     tree_v2.build(leaves_v2).expect("tree builds");
-    contract_state.update_root(200, tree_v2.root);
+    contract_state
+        .update_root(200, tree_v2.root)
+        .expect("root submission succeeds");
 
     // Verify proof from v1 against v1 root
     let proof_v1 = tree_v1.generate_proof(0).expect("proof generates");

@@ -37,7 +37,7 @@ Source Chain Block
 Deploys and configures the contract with a single admin (the relayer authority). Can only be called once.
 
 ### `update_root(block_height: u32, new_root: BytesN<32>)`
-Stores a Merkle state root for a given source-chain block height. Only the admin can call this.
+Stores a Merkle state root for a given source-chain block height. Only the admin can call this. Re-submitting the same root for the same height fails with `State root already submitted`; a different root may replace the stored root.
 
 ### `get_root(block_height: u32) → Option<BytesN<32>>`
 Returns the stored state root for a block height, or `None` if not yet posted.
@@ -432,7 +432,7 @@ soroban contract invoke \
 ## Security Considerations
 
 - **Relayer trust**: The contract trusts whoever holds the admin key to post correct roots. In production, the admin should be a multi-sig account or a decentralized relayer network.
-- **Root history**: Only the latest root per block height is stored. If a relayer posts an incorrect root and then corrects it, the old root is overwritten. Consumers should verify the root matches the source chain before relying on it.
+- **Root history**: Only the latest root per block height is stored. If a relayer posts an incorrect root and then corrects it with a different value, the old root is overwritten. Exact duplicate submissions are rejected. Consumers should verify the root matches the source chain before relying on it.
 - **Proof malleability**: The SHA-256 hash function used here is collision-resistant. Proofs cannot be forged without breaking SHA-256.
 - **Replay protection**: successful payload, signed-message, and bare-leaf verification consumes the supplied nonce. Nonces are global to this verifier instance, so callers must ensure they are unique across all source chains and message types.
 - **Event observability**: Successful verifications emit a `verify` event, allowing off-chain indexers to track verification activity without polling contract state.

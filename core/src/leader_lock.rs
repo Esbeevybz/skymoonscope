@@ -3,14 +3,12 @@
 //! collection) runs on exactly one instance at a time and doesn't race on
 //! shared state.
 //!
-//! This is a simplified, single-Redis-node lease lock: `SET key token NX
-//! PX` to acquire, a Lua compare-and-expire script to renew, and a
-//! compare-and-delete Lua script to release — the same primitives the
-//! Redlock algorithm builds on, sized down to the one `redis_url` this
-//! service already connects to for its job queue.
+//! The Redis lease is paired with a monotonic fencing token. Protected writes
+//! carry the token so a former leader cannot overwrite work after a newer
+//! leader has registered its token with the backing store.
 
 use prometheus::{GaugeVec, Opts};
-use redis::{AsyncCommands, Client as RedisClient, ExistenceCheck, SetExpiry, SetOptions};
+use redis::Client as RedisClient;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
@@ -40,7 +38,6 @@ fn set_leader_lock_held(service: &str, held: bool) {
         .with_label_values(&[service])
         .set(if held { 1.0 } else { 0.0 });
 }
-=======
 
 /// Number of consecutive Redis connection failures after which a `Critical`
 /// `SysAlarm` is emitted (Issue #506).  A single transient blip is tolerated;
@@ -62,6 +59,15 @@ if redis.call("GET", KEYS[1]) == ARGV[1] then
 else
     return 0
 end
+"#;
+
+const ACQUIRE_SCRIPT: &str = r#"
+if redis.call("EXISTS", KEYS[1]) == 1 then
+    return 0
+end
+local fencing_token = redis.call("INCR", KEYS[2])
+redis.call("PSETEX", KEYS[1], ARGV[2], ARGV[1])
+return fencing_token
 "#;
 
 const RENEW_SCRIPT_SHA: &str = "9d70d8566d8043418770b1952c5d93613a3d574f";
@@ -92,6 +98,7 @@ pub struct RedisLeaderLock {
     redis: RedisClient,
     key: String,
     token: String,
+    fencing_token: AtomicU64,
     ttl_ms: usize,
     /// How often the lease is proactively renewed before it expires.
     renewal_interval_ms: usize,
@@ -135,6 +142,7 @@ impl RedisLeaderLock {
             redis,
             key: key.into(),
             token: Uuid::new_v4().to_string(),
+            fencing_token: AtomicU64::new(0),
             ttl_ms,
             renewal_interval_ms,
             lease_deadline: std::sync::Mutex::new(None),
@@ -155,6 +163,18 @@ impl RedisLeaderLock {
     /// Number of consecutive Redis connection failures observed.
     pub fn consecutive_connection_failures(&self) -> u64 {
         self.consecutive_connection_failures.load(Ordering::Relaxed)
+    }
+
+    /// Return the current lease's fencing token while its local lease remains
+    /// valid.
+    pub fn fencing_token(&self) -> Option<u64> {
+        let valid = self
+            .lease_deadline
+            .lock()
+            .expect("leader lock deadline mutex poisoned")
+            .is_some_and(|deadline| Instant::now() < deadline);
+        let token = self.fencing_token.load(Ordering::Acquire);
+        (valid && token > 0).then_some(token)
     }
 
     /// Whether the leader lock is degraded, i.e. consecutive Redis connection
@@ -245,7 +265,6 @@ impl RedisLeaderLock {
             "leader lock released"
         );
     }
-=======
 
     /// Override the proactive renewal interval (default: 40% of the TTL).
     ///
@@ -334,7 +353,6 @@ impl RedisLeaderLock {
                 .expect("leader lock renewal mutex poisoned") = None;
             self.mark_released();
         }
-=======
 
         let mut conn = match self.redis.get_multiplexed_async_connection().await {
             Ok(c) => {
@@ -346,7 +364,6 @@ impl RedisLeaderLock {
                 set_leader_lock_held(&self.key, false);
                 return false;
             }
-=======
         };
 
         // If we already hold the lease, extend it.
@@ -377,26 +394,48 @@ impl RedisLeaderLock {
             self.mark_acquired();
             return true;
         }
-=======
 
         // Otherwise try to claim it fresh (fails if another instance holds it).
-        let opts = SetOptions::default()
-            .conditional_set(ExistenceCheck::NX)
-            .with_expiration(SetExpiry::PX(self.ttl_ms));
-
-        let acquired = conn
-            .set_options::<_, _, bool>(&self.key, self.token.as_str(), opts)
+        let fencing_key = format!("{}:fencing_token", self.key);
+        let fencing_token: i64 = match redis::Script::new(ACQUIRE_SCRIPT)
+            .key(&self.key)
+            .key(&fencing_key)
+            .arg(self.token.as_str())
+            .arg(self.ttl_ms)
+            .invoke_async(&mut conn)
             .await
-            .unwrap_or(false);
-        if acquired {
+        {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    "Leader fencing-token acquisition script failed"
+                );
+                self.record_connection_failure(&error);
+                self.fencing_token.store(0, Ordering::Release);
+                return false;
+            }
+        };
+        if fencing_token > 0 {
+            self.fencing_token
+                .store(fencing_token as u64, Ordering::Release);
             self.update_lease_deadline();
             self.mark_acquired();
+            true
         } else {
+            self.fencing_token.store(0, Ordering::Release);
+            *self
+                .lease_deadline
+                .lock()
+                .expect("leader lock deadline mutex poisoned") = None;
+            *self
+                .next_renewal
+                .lock()
+                .expect("leader lock renewal mutex poisoned") = None;
             set_leader_lock_held(&self.key, false);
+            false
         }
-        acquired
     }
-=======
 
     fn update_lease_deadline(&self) {
         let now = Instant::now();
@@ -440,10 +479,10 @@ impl RedisLeaderLock {
             .next_renewal
             .lock()
             .expect("leader lock renewal mutex poisoned") = None;
+        self.fencing_token.store(0, Ordering::Release);
         self.mark_released();
     }
 }
-=======
 
 #[cfg(test)]
 mod tests {
@@ -542,4 +581,3 @@ mod tests {
         );
     }
 }
-=======
