@@ -261,6 +261,8 @@ impl FeeCollector {
         &self,
         sample: &LedgerFeeSample,
     ) -> Result<(), FeeCollectorError> {
+        validate_fee_sample(sample)?;
+
         let store = Arc::clone(&self.store);
         let ledger = sample.ledger_sequence;
         let mut attempt = 0usize;
@@ -789,6 +791,14 @@ impl FeeCollector {
         for tx in transactions {
             if let Some(fee_charged) = tx["feeCharged"].as_str() {
                 if let Ok(fee) = fee_charged.parse::<i64>() {
+                    if fee <= 0 {
+                        tracing::warn!(
+                            ledger = sequence,
+                            fee_amount = fee,
+                            "Ignoring transaction with non-positive fee amount"
+                        );
+                        continue;
+                    }
                     total_fee_charged += fee;
                     max_fee = max_fee.max(fee);
                     tx_count += 1;
@@ -885,6 +895,24 @@ fn cached_latest_ledger(cache: &Mutex<Option<(u64, Instant)>>, ttl: Duration) ->
         .map(|(sequence, _)| *sequence)
 }
 
+fn validate_fee_sample(sample: &LedgerFeeSample) -> Result<(), FeeCollectorError> {
+    for (field, amount) in [("base_fee", sample.base_fee), ("max_fee", sample.max_fee)] {
+        if amount <= 0 {
+            tracing::warn!(
+                ledger = sample.ledger_sequence,
+                fee_field = field,
+                fee_amount = amount,
+                "Rejecting fee record with non-positive fee amount"
+            );
+            return Err(FeeCollectorError::ParseError(format!(
+                "{field} must be positive, got {amount}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,6 +976,38 @@ mod tests {
         assert_eq!(sample.base_fee, 100);
         assert_eq!(sample.fee_charged, 0);
         assert_eq!(sample.transaction_count, 0);
+    }
+
+    #[test]
+    fn non_positive_fee_amounts_are_rejected() {
+        for amount in [-1, 0] {
+            let mut sample = FeeCollector::sample_from_transactions(45, &[]);
+            sample.base_fee = amount;
+            assert!(matches!(
+                validate_fee_sample(&sample),
+                Err(FeeCollectorError::ParseError(_))
+            ));
+
+            sample.base_fee = 100;
+            sample.max_fee = amount;
+            assert!(matches!(
+                validate_fee_sample(&sample),
+                Err(FeeCollectorError::ParseError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn non_positive_transaction_fees_are_ignored() {
+        for amount in [-1, 0] {
+            let transactions = vec![serde_json::json!({ "feeCharged": amount.to_string() })];
+            let sample = FeeCollector::sample_from_transactions(46, &transactions);
+
+            assert_eq!(sample.base_fee, 100);
+            assert_eq!(sample.max_fee, 100);
+            assert_eq!(sample.fee_charged, 0);
+            assert_eq!(sample.transaction_count, 0);
+        }
     }
 
     #[tokio::test]
