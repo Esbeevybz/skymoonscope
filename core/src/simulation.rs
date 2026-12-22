@@ -35,8 +35,15 @@ pub enum SimulationError {
     #[error("RPC node timeout")]
     NodeTimeout,
 
-    #[error("Simulation cancelled")]
-    Cancelled,
+    /// A simulation deadline was exceeded (request timeout, local-runner
+    /// deadline, or cancellation due to timeout). Retriable.
+    #[error("Simulation timed out: {0}")]
+    Timeout(String),
+
+    /// The contract panicked or trapped during host execution. Terminal —
+    /// retrying will not change the outcome.
+    #[error("Contract panicked: {message}")]
+    ContractPanic { message: String },
 
     #[error("Node returned an error: {0}")]
     NodeError(String),
@@ -90,7 +97,12 @@ impl SimulationError {
     /// (`ExecutionFailed`, `InvalidContract`, bad input) is terminal —
     /// retrying on RPC would hide a real bug.
     pub fn is_retriable(&self) -> bool {
-        matches!(self, SimulationError::LocalUnavailable)
+        matches!(
+            self,
+            SimulationError::LocalUnavailable
+                | SimulationError::Timeout(_)
+                | SimulationError::NodeTimeout
+        )
     }
 }
 
@@ -102,7 +114,13 @@ impl SimulationError {
 /// for debugging but carries no retry meaning at the API boundary.
 impl From<soroban_env_host::HostError> for SimulationError {
     fn from(e: soroban_env_host::HostError) -> Self {
-        SimulationError::ExecutionFailed(format!("{e:?}"))
+        let debug = format!("{e:?}");
+        let lower = debug.to_ascii_lowercase();
+        if lower.contains("panic") || lower.contains("trap") {
+            SimulationError::ContractPanic { message: debug }
+        } else {
+            SimulationError::ExecutionFailed(debug)
+        }
     }
 }
 
@@ -2011,7 +2029,9 @@ impl SimulationEngine {
 
     fn is_significant_search_failure(err: &SimulationError) -> bool {
         match err {
-            SimulationError::NodeTimeout | SimulationError::NetworkError(_) => true,
+            SimulationError::NodeTimeout
+            | SimulationError::Timeout(_)
+            | SimulationError::NetworkError(_) => true,
             SimulationError::RpcRequestFailed(msg) => {
                 msg.starts_with("HTTP error:")
                     || msg.starts_with("Network error:")
@@ -5158,6 +5178,22 @@ mod tests {
         let bad_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
         let res = profile_contract(bad_wasm, "foo".to_string(), vec![], None, None);
         assert!(res.is_err(), "should return error rather than panicking");
+    }
+
+    #[test]
+    fn test_timeout_error_is_retriable() {
+        let err = SimulationError::Timeout("deadline exceeded".to_string());
+        assert!(err.is_retriable());
+        assert!(matches!(err, SimulationError::Timeout(_)));
+    }
+
+    #[test]
+    fn test_contract_panic_error_is_terminal() {
+        let err = SimulationError::ContractPanic {
+            message: "host trap".to_string(),
+        };
+        assert!(!err.is_retriable());
+        assert!(matches!(err, SimulationError::ContractPanic { .. }));
     }
 }
 

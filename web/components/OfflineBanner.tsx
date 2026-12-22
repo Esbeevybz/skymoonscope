@@ -3,24 +3,41 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Wifi, WifiOff, X } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 
 type OfflineState = "online" | "offline" | "reconnecting";
+
+export interface OfflineBannerProps {
+  /**
+   * Optional callback invoked when connectivity is restored after being offline.
+   * Called in addition to the default React Query cache invalidation.
+   */
+  onReconnect?: () => void;
+}
 
 /**
  * OfflineBanner - A dismissible top-of-page banner that monitors network connectivity.
  *
  * - Shows a warning banner when the browser detects the device is offline.
  * - Shows a "Back online! Reconnecting..." success banner briefly when connectivity returns.
+ * - Invalidates React Query caches on reconnect so stale data is refreshed.
  * - Can be dismissed manually via the close button (persists for the current session until
  *   the offline state is re-triggered).
  */
-export function OfflineBanner() {
+export function OfflineBanner({ onReconnect }: OfflineBannerProps = {}) {
   const [offlineState, setOfflineState] = useState<OfflineState>(
     typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "online"
   );
   const [dismissed, setDismissed] = useState(false);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  const queryClient = useQueryClient();
+  const onReconnectRef = useRef(onReconnect);
+
+  // Keep the latest callback without re-registering listeners
+  useEffect(() => {
+    onReconnectRef.current = onReconnect;
+  }, [onReconnect]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -34,10 +51,14 @@ export function OfflineBanner() {
 
   const handleOnline = useCallback(() => {
     if (!mountedRef.current) return;
-    // If we were offline, show the "back online" banner briefly
+    // If we were offline, show the "back online" banner briefly and refresh data
     if (offlineState === "offline") {
       setOfflineState("reconnecting");
       setDismissed(false);
+
+      // Refresh stale data by invalidating all React Query caches
+      void queryClient.invalidateQueries();
+      onReconnectRef.current?.();
 
       // Auto-dismiss after 3 seconds
       if (reconnectTimerRef.current) {
@@ -50,7 +71,7 @@ export function OfflineBanner() {
         }
       }, 3000);
     }
-  }, [offlineState]);
+  }, [offlineState, queryClient]);
 
   const handleOffline = useCallback(() => {
     if (!mountedRef.current) return;

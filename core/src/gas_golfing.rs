@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use utoipa::ToSchema;
 use wasmparser::{Parser, Payload};
 
@@ -28,6 +29,220 @@ pub struct GasGolfingReport {
     pub total_suggestions: usize,
     pub suggestions: Vec<GasGolfingSuggestion>,
     pub summary: HashMap<String, usize>, // pattern_type -> count
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Externally loadable gas-golfing rules (ISSUE-782)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Environment variable pointing at an external gas-golfing rules file.
+///
+/// The file may be TOML or JSON (detected by extension, then by content).
+/// When the variable is unset, or the file cannot be read or parsed, the
+/// analyzer falls back to the built-in [`GAS_GOLF_PATTERNS`] rules.
+pub const GAS_GOLF_RULES_PATH_ENV: &str = "GAS_GOLF_RULES_PATH";
+
+/// A single externally configurable gas-golfing rule.
+///
+/// Each rule maps a byte-pattern detector (identified by [`GasGolfPatternKind`])
+/// to the suggestion emitted when the detector's threshold is exceeded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GasGolfRule {
+    /// Stable identifier of the detector this rule drives.
+    pub pattern: GasGolfPatternKind,
+    /// `pattern_type` reported on the emitted suggestion.
+    pub pattern_type: String,
+    /// Human-readable description of the issue.
+    pub description: String,
+    /// Severity reported on the suggestion (`"low"`, `"medium"`, `"high"`).
+    pub severity: String,
+    /// Estimated gas saved per occurrence.
+    #[serde(default)]
+    pub gas_saved_estimate: Option<u64>,
+    /// Suggested remediation.
+    pub suggested_fix: String,
+    /// Optional code example (only shown for Rust contracts).
+    #[serde(default)]
+    pub code_example: Option<String>,
+    /// Minimum number of detected occurrences before the rule fires.
+    /// Ignored by detectors that are boolean (e.g. `mul_by_small_const`).
+    #[serde(default)]
+    pub threshold: usize,
+}
+
+/// Detector backing a [`GasGolfRule`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GasGolfPatternKind {
+    /// `block`+`loop` headers whose body window contains repeated calls.
+    LoopInvariantWork,
+    /// `memory.grow` (`0x40 0x00`) sequences.
+    MemoryGrow,
+    /// Integer division/remainder opcodes.
+    DivRem,
+    /// `i32.const <n>; i32.mul` sequences.
+    MulBySmallConst,
+    /// `call <low_index>` host-function invocations.
+    LowIndexCall,
+    /// `if` (`0x04`) opcodes.
+    IfCount,
+}
+
+/// Wrapper accepted for rule files: either a bare array of rules or an object
+/// with a `rules` field (allowing future top-level metadata).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RulesFile {
+    List(Vec<GasGolfRule>),
+    Wrapped { rules: Vec<GasGolfRule> },
+}
+
+impl RulesFile {
+    fn into_rules(self) -> Vec<GasGolfRule> {
+        match self {
+            RulesFile::List(rules) => rules,
+            RulesFile::Wrapped { rules } => rules,
+        }
+    }
+}
+
+/// Built-in gas-golfing rules used when no external rule file is configured.
+pub const GAS_GOLF_PATTERNS: [GasGolfRule; 6] = [
+    GasGolfRule {
+        pattern: GasGolfPatternKind::LoopInvariantWork,
+        pattern_type: String::new(), // filled at use site for dynamic descriptions
+        description: String::new(),
+        severity: String::new(),
+        gas_saved_estimate: None,
+        suggested_fix: String::new(),
+        code_example: None,
+        threshold: 1,
+    },
+    GasGolfRule {
+        pattern: GasGolfPatternKind::MemoryGrow,
+        pattern_type: String::new(),
+        description: String::new(),
+        severity: String::new(),
+        gas_saved_estimate: None,
+        suggested_fix: String::new(),
+        code_example: None,
+        threshold: 8,
+    },
+    GasGolfRule {
+        pattern: GasGolfPatternKind::DivRem,
+        pattern_type: String::new(),
+        description: String::new(),
+        severity: String::new(),
+        gas_saved_estimate: None,
+        suggested_fix: String::new(),
+        code_example: None,
+        threshold: 10,
+    },
+    GasGolfRule {
+        pattern: GasGolfPatternKind::MulBySmallConst,
+        pattern_type: String::new(),
+        description: String::new(),
+        severity: String::new(),
+        gas_saved_estimate: None,
+        suggested_fix: String::new(),
+        code_example: None,
+        threshold: 1,
+    },
+    GasGolfRule {
+        pattern: GasGolfPatternKind::LowIndexCall,
+        pattern_type: String::new(),
+        description: String::new(),
+        severity: String::new(),
+        gas_saved_estimate: None,
+        suggested_fix: String::new(),
+        code_example: None,
+        threshold: 20,
+    },
+    GasGolfRule {
+        pattern: GasGolfPatternKind::IfCount,
+        pattern_type: String::new(),
+        description: String::new(),
+        severity: String::new(),
+        gas_saved_estimate: None,
+        suggested_fix: String::new(),
+        code_example: None,
+        threshold: 25,
+    },
+];
+
+/// Parse a rules document as TOML or JSON.
+///
+/// The format is chosen by file extension when available, otherwise by
+/// sniffing the content (a leading `{` or `[` is treated as JSON).
+fn parse_rules_document(content: &str, path: Option<&Path>) -> Result<Vec<GasGolfRule>, String> {
+    let ext = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+
+    let looks_like_json = content.trim_start().starts_with(['{', '[']);
+
+    match ext.as_deref() {
+        Some("json") => parse_json_rules(content),
+        Some("toml") => parse_toml_rules(content),
+        _ if looks_like_json => parse_json_rules(content),
+        _ => parse_toml_rules(content),
+    }
+}
+
+fn parse_json_rules(content: &str) -> Result<Vec<GasGolfRule>, String> {
+    let parsed: RulesFile =
+        serde_json::from_str(content).map_err(|e| format!("invalid JSON rules: {e}"))?;
+    Ok(parsed.into_rules())
+}
+
+fn parse_toml_rules(content: &str) -> Result<Vec<GasGolfRule>, String> {
+    let parsed: RulesFile =
+        toml::from_str(content).map_err(|e| format!("invalid TOML rules: {e}"))?;
+    Ok(parsed.into_rules())
+}
+
+/// Load gas-golfing rules from `GAS_GOLF_RULES_PATH`, falling back to the
+/// built-in [`GAS_GOLF_PATTERNS`] when the variable is unset or loading fails.
+///
+/// A warning is logged whenever an explicitly configured file cannot be used.
+pub fn load_gas_golf_rules() -> Vec<GasGolfRule> {
+    let path = match std::env::var(GAS_GOLF_RULES_PATH_ENV) {
+        Ok(p) if !p.trim().is_empty() => p,
+        _ => return GAS_GOLF_PATTERNS.to_vec(),
+    };
+
+    let path_ref = Path::new(&path);
+    let content = match std::fs::read_to_string(path_ref) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                path = %path,
+                error = %e,
+                "failed to read gas-golfing rules file; falling back to built-in rules"
+            );
+            return GAS_GOLF_PATTERNS.to_vec();
+        }
+    };
+
+    match parse_rules_document(&content, Some(path_ref)) {
+        Ok(rules) if !rules.is_empty() => rules,
+        Ok(_) => {
+            tracing::warn!(
+                path = %path,
+                "gas-golfing rules file contained no rules; falling back to built-in rules"
+            );
+            GAS_GOLF_PATTERNS.to_vec()
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %path,
+                error = %e,
+                "failed to parse gas-golfing rules file; falling back to built-in rules"
+            );
+            GAS_GOLF_PATTERNS.to_vec()
+        }
+    }
 }
 
 /// Maximum accepted WASM binary size for a single gas-golfing analysis request.
@@ -62,11 +277,13 @@ impl std::fmt::Display for GasGolfingError {
 
 impl std::error::Error for GasGolfingError {}
 
-pub struct GasGolfingAnalyzer;
+pub struct GasGolfingAnalyzer {
+    rules: Vec<GasGolfRule>,
+}
 
 impl Default for GasGolfingAnalyzer {
     fn default() -> Self {
-        Self
+        Self::new()
     }
 }
 
@@ -215,8 +432,27 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 impl GasGolfingAnalyzer {
+    /// Create an analyzer using rules loaded from `GAS_GOLF_RULES_PATH` when
+    /// configured, otherwise the built-in [`GAS_GOLF_PATTERNS`].
     pub fn new() -> Self {
-        Self
+        Self {
+            rules: load_gas_golf_rules(),
+        }
+    }
+
+    /// Create an analyzer with an explicit rule set.
+    pub fn with_rules(rules: Vec<GasGolfRule>) -> Self {
+        Self { rules }
+    }
+
+    /// Return the rules this analyzer evaluates.
+    pub fn rules(&self) -> &[GasGolfRule] {
+        &self.rules
+    }
+
+    /// Look up the configured rule for a detector, if present.
+    fn rule_for(&self, kind: GasGolfPatternKind) -> Option<&GasGolfRule> {
+        self.rules.iter().find(|r| r.pattern == kind)
     }
 
     /// Analyze a WASM binary, rejecting inputs larger than [`MAX_WASM_BYTES`]
@@ -251,7 +487,8 @@ impl GasGolfingAnalyzer {
         // keeping analysis linear in the size of the binary (ISSUE-751).
         let scan = WasmScan::new(wasm_bytes);
 
-        // Analyze WASM bytecode for common gas-heavy patterns
+        // Analyze WASM bytecode for common gas-heavy patterns, driven by the
+        // configured rule set (external file or built-in defaults).
         suggestions.extend(self.analyze_loop_patterns(&scan));
         suggestions.extend(self.analyze_memory_patterns(&scan));
         suggestions.extend(self.analyze_arithmetic_patterns(&scan));
@@ -302,27 +539,60 @@ impl GasGolfingAnalyzer {
         // The count of loop headers whose body window contains 2+ calls was
         // accumulated during the single combined pass.
         let loop_with_invariant_work = scan.loops_with_invariant_work;
+        let threshold = self
+            .rule_for(GasGolfPatternKind::LoopInvariantWork)
+            .map(|r| r.threshold)
+            .unwrap_or(1);
 
-        if loop_with_invariant_work > 0 {
-            suggestions.push(GasGolfingSuggestion {
-                pattern_type: "loop_optimization".to_string(),
-                description: format!(
-                    "Detected {} loop(s) with repeated function calls that may be candidates \
-                     for loop-invariant code motion",
-                    loop_with_invariant_work
-                ),
-                location: Some("unknown".to_string()),
-                severity: "medium".to_string(),
-                gas_saved_estimate: Some(500 * loop_with_invariant_work as u64),
-                suggested_fix:
+        if loop_with_invariant_work >= threshold && loop_with_invariant_work > 0 {
+            let rule = self.rule_for(GasGolfPatternKind::LoopInvariantWork);
+            let pattern_type = rule
+                .map(|r| r.pattern_type.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "loop_optimization".to_string());
+            let description = rule
+                .map(|r| r.description.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "Detected {} loop(s) with repeated function calls that may be candidates \
+                         for loop-invariant code motion",
+                        loop_with_invariant_work
+                    )
+                });
+            let severity = rule
+                .map(|r| r.severity.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "medium".to_string());
+            let gas_saved_estimate = rule
+                .and_then(|r| r.gas_saved_estimate)
+                .or(Some(500 * loop_with_invariant_work as u64));
+            let suggested_fix = rule
+                .map(|r| r.suggested_fix.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
                     "Hoist invariant computations outside the loop body; consider bitwise \
                      operations or lookup tables for repetitive calculations"
-                        .to_string(),
-                code_example: Some(
-                    "Replace:\n  for i in 0..256 { if i & mask != 0 { count += 1; } }\n\
-                     With:\n  count = mask.count_ones();"
-                        .to_string(),
-                ),
+                        .to_string()
+                });
+            let code_example = rule
+                .and_then(|r| r.code_example.clone())
+                .or_else(|| {
+                    Some(
+                        "Replace:\n  for i in 0..256 { if i & mask != 0 { count += 1; } }\n\
+                         With:\n  count = mask.count_ones();"
+                            .to_string(),
+                    )
+                });
+
+            suggestions.push(GasGolfingSuggestion {
+                pattern_type,
+                description,
+                location: Some("unknown".to_string()),
+                severity,
+                gas_saved_estimate,
+                suggested_fix,
+                code_example,
                 language_hint: None,
             });
         }
@@ -352,27 +622,58 @@ impl GasGolfingAnalyzer {
         // modules, which covers all current Soroban contracts).  The count was
         // accumulated during the single combined pass.
         let grow_count = scan.memory_grow_count;
+        let threshold = self
+            .rule_for(GasGolfPatternKind::MemoryGrow)
+            .map(|r| r.threshold)
+            .unwrap_or(8);
 
-        if grow_count > 8 {
-            suggestions.push(GasGolfingSuggestion {
-                pattern_type: "memory_allocation".to_string(),
-                description: format!(
-                    "High memory.grow call count ({}) detected — repeated heap expansion \
-                     is expensive",
-                    grow_count
-                ),
-                location: None,
-                severity: "high".to_string(),
-                gas_saved_estimate: Some(1000),
-                suggested_fix:
+        if grow_count > threshold {
+            let rule = self.rule_for(GasGolfPatternKind::MemoryGrow);
+            let pattern_type = rule
+                .map(|r| r.pattern_type.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "memory_allocation".to_string());
+            let description = rule
+                .map(|r| r.description.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "High memory.grow call count ({}) detected — repeated heap expansion \
+                         is expensive",
+                        grow_count
+                    )
+                });
+            let severity = rule
+                .map(|r| r.severity.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "high".to_string());
+            let gas_saved_estimate = rule.and_then(|r| r.gas_saved_estimate).or(Some(1000));
+            let suggested_fix = rule
+                .map(|r| r.suggested_fix.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
                     "Pre-allocate a sufficiently large buffer once rather than growing \
                      the heap repeatedly in hot paths"
-                        .to_string(),
-                code_example: Some(
-                    "Use a pre-allocated Vec::with_capacity(n) instead of pushing \
-                     into a default Vec inside a loop"
-                        .to_string(),
-                ),
+                        .to_string()
+                });
+            let code_example = rule
+                .and_then(|r| r.code_example.clone())
+                .or_else(|| {
+                    Some(
+                        "Use a pre-allocated Vec::with_capacity(n) instead of pushing \
+                         into a default Vec inside a loop"
+                            .to_string(),
+                    )
+                });
+
+            suggestions.push(GasGolfingSuggestion {
+                pattern_type,
+                description,
+                location: None,
+                severity,
+                gas_saved_estimate,
+                suggested_fix,
+                code_example,
                 language_hint: None,
             });
         }
@@ -407,23 +708,57 @@ impl GasGolfingAnalyzer {
         //   threshold is conservative; 0x80-0x82 are omitted to avoid false
         //   hits).
         let div_count = scan.div_rem_count;
+        let div_threshold = self
+            .rule_for(GasGolfPatternKind::DivRem)
+            .map(|r| r.threshold)
+            .unwrap_or(10);
 
-        if div_count > 10 {
-            suggestions.push(GasGolfingSuggestion {
-                pattern_type: "arithmetic_optimization".to_string(),
-                description: format!(
-                    "Frequent integer division/remainder operations detected ({}). \
-                     Division is significantly more expensive than bitwise operations.",
-                    div_count
-                ),
-                location: None,
-                severity: "medium".to_string(),
-                gas_saved_estimate: Some(200),
-                suggested_fix:
+        if div_count > div_threshold {
+            let rule = self.rule_for(GasGolfPatternKind::DivRem);
+            let pattern_type = rule
+                .map(|r| r.pattern_type.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "arithmetic_optimization".to_string());
+            let description = rule
+                .map(|r| r.description.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "Frequent integer division/remainder operations detected ({}). \
+                         Division is significantly more expensive than bitwise operations.",
+                        div_count
+                    )
+                });
+            let severity = rule
+                .map(|r| r.severity.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "medium".to_string());
+            let gas_saved_estimate = rule.and_then(|r| r.gas_saved_estimate).or(Some(200));
+            let suggested_fix = rule
+                .map(|r| r.suggested_fix.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
                     "Replace divisions by powers of two with bitwise right-shifts; \
                      use reciprocal multiplication for known constant divisors"
-                        .to_string(),
-                code_example: Some("Replace: x / 2\nWith: x >> 1\n\nReplace: x % 8\nWith: x & 7".to_string()),
+                        .to_string()
+                });
+            let code_example = rule
+                .and_then(|r| r.code_example.clone())
+                .or_else(|| {
+                    Some(
+                        "Replace: x / 2\nWith: x >> 1\n\nReplace: x % 8\nWith: x & 7"
+                            .to_string(),
+                    )
+                });
+
+            suggestions.push(GasGolfingSuggestion {
+                pattern_type,
+                description,
+                location: None,
+                severity,
+                gas_saved_estimate,
+                suggested_fix,
+                code_example,
                 language_hint: None,
             });
         }
@@ -431,15 +766,38 @@ impl GasGolfingAnalyzer {
         // Look for multiplication by small constants that could be shifts
         // (i32.const <n> followed by i32.mul 0x6C) — detected in the pass.
         if scan.has_mul_by_small_const {
+            let rule = self.rule_for(GasGolfPatternKind::MulBySmallConst);
+            let pattern_type = rule
+                .map(|r| r.pattern_type.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "multiplication_optimization".to_string());
+            let description = rule
+                .map(|r| r.description.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Multiplication by small constant detected".to_string());
+            let severity = rule
+                .map(|r| r.severity.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "low".to_string());
+            let gas_saved_estimate = rule.and_then(|r| r.gas_saved_estimate).or(Some(50));
+            let suggested_fix = rule
+                .map(|r| r.suggested_fix.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    "Use bitwise shifts for multiplication/division by powers of 2".to_string()
+                });
+            let code_example = rule
+                .and_then(|r| r.code_example.clone())
+                .or_else(|| Some("Replace: x * 8\nWith: x << 3".to_string()));
+
             suggestions.push(GasGolfingSuggestion {
-                pattern_type: "multiplication_optimization".to_string(),
-                description: "Multiplication by small constant detected".to_string(),
+                pattern_type,
+                description,
                 location: None,
-                severity: "low".to_string(),
-                gas_saved_estimate: Some(50),
-                suggested_fix:
-                    "Use bitwise shifts for multiplication/division by powers of 2".to_string(),
-                code_example: Some("Replace: x * 8\nWith: x << 3".to_string()),
+                severity,
+                gas_saved_estimate,
+                suggested_fix,
+                code_example,
                 language_hint: None,
             });
         }
@@ -476,25 +834,54 @@ impl GasGolfingAnalyzer {
         // which in a Soroban contract are predominantly host (storage) calls.
         // The count was accumulated during the single combined pass.
         let storage_call_count = scan.low_index_call_count;
+        let threshold = self
+            .rule_for(GasGolfPatternKind::LowIndexCall)
+            .map(|r| r.threshold)
+            .unwrap_or(20);
 
-        if storage_call_count > 20 {
-            suggestions.push(GasGolfingSuggestion {
-                pattern_type: "storage_batching".to_string(),
-                description: format!(
-                    "High host-function call count ({}) — likely excessive ledger reads/writes \
-                     that could be batched",
-                    storage_call_count
-                ),
-                location: None,
-                severity: "high".to_string(),
-                gas_saved_estimate: Some(2000),
-                suggested_fix:
+        if storage_call_count > threshold {
+            let rule = self.rule_for(GasGolfPatternKind::LowIndexCall);
+            let pattern_type = rule
+                .map(|r| r.pattern_type.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "storage_batching".to_string());
+            let description = rule
+                .map(|r| r.description.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "High host-function call count ({}) — likely excessive ledger reads/writes \
+                         that could be batched",
+                        storage_call_count
+                    )
+                });
+            let severity = rule
+                .map(|r| r.severity.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "high".to_string());
+            let gas_saved_estimate = rule.and_then(|r| r.gas_saved_estimate).or(Some(2000));
+            let suggested_fix = rule
+                .map(|r| r.suggested_fix.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
                     "Batch storage operations: read values into locals once, compute results \
                      in-memory, then write back once at the end"
-                        .to_string(),
-                code_example: Some(
-                    "Use a single storage update instead of multiple separate calls".to_string(),
-                ),
+                        .to_string()
+                });
+            let code_example = rule
+                .and_then(|r| r.code_example.clone())
+                .or_else(|| {
+                    Some("Use a single storage update instead of multiple separate calls".to_string())
+                });
+
+            suggestions.push(GasGolfingSuggestion {
+                pattern_type,
+                description,
+                location: None,
+                severity,
+                gas_saved_estimate,
+                suggested_fix,
+                code_example,
                 language_hint: None,
             });
         }
@@ -524,25 +911,54 @@ impl GasGolfingAnalyzer {
         // Count WASM `if` instructions (0x04) only — each `else` (0x05) is
         // already accounted for by its paired `if`.  Counted in the pass.
         let if_count = scan.if_count;
+        let threshold = self
+            .rule_for(GasGolfPatternKind::IfCount)
+            .map(|r| r.threshold)
+            .unwrap_or(25);
 
-        if if_count > 25 {
-            suggestions.push(GasGolfingSuggestion {
-                pattern_type: "branch_optimization".to_string(),
-                description: format!(
-                    "Complex conditional logic detected: {} `if` instructions — consider \
-                     simplifying or using lookup tables",
-                    if_count
-                ),
-                location: None,
-                severity: "medium".to_string(),
-                gas_saved_estimate: Some(300),
-                suggested_fix:
+        if if_count > threshold {
+            let rule = self.rule_for(GasGolfPatternKind::IfCount);
+            let pattern_type = rule
+                .map(|r| r.pattern_type.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "branch_optimization".to_string());
+            let description = rule
+                .map(|r| r.description.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "Complex conditional logic detected: {} `if` instructions — consider \
+                         simplifying or using lookup tables",
+                        if_count
+                    )
+                });
+            let severity = rule
+                .map(|r| r.severity.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "medium".to_string());
+            let gas_saved_estimate = rule.and_then(|r| r.gas_saved_estimate).or(Some(300));
+            let suggested_fix = rule
+                .map(|r| r.suggested_fix.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
                     "Simplify conditional logic; consider lookup tables or early returns \
                      to flatten deeply nested if-else chains"
-                        .to_string(),
-                code_example: Some(
-                    "Replace nested if-else with a lookup table or early returns".to_string(),
-                ),
+                        .to_string()
+                });
+            let code_example = rule
+                .and_then(|r| r.code_example.clone())
+                .or_else(|| {
+                    Some("Replace nested if-else with a lookup table or early returns".to_string())
+                });
+
+            suggestions.push(GasGolfingSuggestion {
+                pattern_type,
+                description,
+                location: None,
+                severity,
+                gas_saved_estimate,
+                suggested_fix,
+                code_example,
                 language_hint: None,
             });
         }
@@ -992,6 +1408,78 @@ mod tests {
             "loop-invariant pattern must not trigger branch_optimization: {:?}",
             branch
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // External rule loading (ISSUE-782)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_parse_json_rules_document() {
+        let json = r#"[
+            {
+                "pattern": "if_count",
+                "pattern_type": "custom_branch",
+                "description": "too many branches",
+                "severity": "high",
+                "gas_saved_estimate": 42,
+                "suggested_fix": "simplify",
+                "threshold": 2
+            }
+        ]"#;
+        let rules = parse_rules_document(json, None).expect("JSON rules should parse");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, GasGolfPatternKind::IfCount);
+        assert_eq!(rules[0].threshold, 2);
+    }
+
+    #[test]
+    fn test_parse_toml_rules_document() {
+        let toml_doc = r#"
+[[rules]]
+pattern = "memory_grow"
+pattern_type = "custom_memory"
+description = "too much growth"
+severity = "medium"
+suggested_fix = "preallocate"
+threshold = 1
+"#;
+        let rules = parse_rules_document(toml_doc, None).expect("TOML rules should parse");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, GasGolfPatternKind::MemoryGrow);
+        assert_eq!(rules[0].pattern_type, "custom_memory");
+    }
+
+    #[test]
+    fn test_analyzer_uses_loaded_rules() {
+        let rules = vec![GasGolfRule {
+            pattern: GasGolfPatternKind::IfCount,
+            pattern_type: "custom_branch".to_string(),
+            description: "custom description".to_string(),
+            severity: "high".to_string(),
+            gas_saved_estimate: Some(42),
+            suggested_fix: "custom fix".to_string(),
+            code_example: None,
+            threshold: 2,
+        }];
+        let analyzer = GasGolfingAnalyzer::with_rules(rules);
+
+        // 3 `if` opcodes exceed the custom threshold of 2.
+        let report = analyzer.analyze_wasm(&[0x04, 0x04, 0x04], "custom_rules");
+        let custom: Vec<_> = report
+            .suggestions
+            .iter()
+            .filter(|s| s.pattern_type == "custom_branch")
+            .collect();
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].severity, "high");
+        assert_eq!(custom[0].gas_saved_estimate, Some(42));
+    }
+
+    #[test]
+    fn test_builtin_rules_used_when_env_absent() {
+        // The built-in rule set must cover every detector.
+        assert_eq!(GAS_GOLF_PATTERNS.len(), 6);
     }
 }
 

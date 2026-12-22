@@ -9,7 +9,133 @@
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
+
+/// The actor recorded on a whitelist audit event when a caller does not supply
+/// one (e.g. startup seeding from `VERIFIED_CONTRACTS`).
+pub const SYSTEM_ACTOR: &str = "system";
+
+/// Action recorded when a contract is added to the whitelist.
+pub const ACTION_WHITELIST_ADD: &str = "whitelist_add";
+/// Action recorded when a contract is removed from the whitelist.
+pub const ACTION_WHITELIST_REMOVE: &str = "whitelist_remove";
+
+/// A structured audit event emitted for every whitelist mutation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WhitelistAuditEvent {
+    /// Who performed the change (admin identity, or [`SYSTEM_ACTOR`]).
+    pub actor: String,
+    /// What happened: [`ACTION_WHITELIST_ADD`] or [`ACTION_WHITELIST_REMOVE`].
+    pub action: String,
+    /// The contract whose whitelist membership changed.
+    pub contract_id: String,
+    /// RFC 3339 UTC timestamp of the change.
+    pub timestamp: String,
+}
+
+impl WhitelistAuditEvent {
+    /// Build an event stamped with the current UTC time.
+    pub fn new(actor: impl Into<String>, action: impl Into<String>, contract_id: impl Into<String>) -> Self {
+        Self {
+            actor: actor.into(),
+            action: action.into(),
+            contract_id: contract_id.into(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+/// Append-only sink for [`WhitelistAuditEvent`]s.
+///
+/// Events are serialized as one JSON object per line and appended to the
+/// configured file. The file is opened in append mode on every write so the
+/// sink never truncates or rewrites prior records.
+#[derive(Debug, Clone)]
+pub struct AuditLogSink {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl AuditLogSink {
+    /// Create a sink that appends JSON lines to `path`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// The file this sink appends to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append `event` as a single JSON line.
+    pub fn append(&self, event: &WhitelistAuditEvent) -> Result<(), ContractRegistryError> {
+        let line = serde_json::to_string(event)
+            .map_err(|e| ContractRegistryError::Audit(e.to_string()))?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| ContractRegistryError::Audit("audit sink lock poisoned".to_string()))?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| ContractRegistryError::Audit(e.to_string()))?;
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| ContractRegistryError::Audit(e.to_string()))?;
+        writeln!(file, "{line}").map_err(|e| ContractRegistryError::Audit(e.to_string()))?;
+        file.flush().map_err(|e| ContractRegistryError::Audit(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Read back every event currently stored in the sink (used by tests and
+    /// compliance tooling).
+    pub fn read_all(&self) -> Result<Vec<WhitelistAuditEvent>, ContractRegistryError> {
+        let contents = match std::fs::read_to_string(&self.path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(ContractRegistryError::Audit(e.to_string())),
+        };
+        contents
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                serde_json::from_str(l).map_err(|e| ContractRegistryError::Audit(e.to_string()))
+            })
+            .collect()
+    }
+}
+
+/// Emit a whitelist audit event to `tracing` and, when a sink is configured,
+/// append it to the append-only audit log.
+fn emit_audit_event(
+    sink: Option<&AuditLogSink>,
+    actor: &str,
+    action: &str,
+    contract_id: &str,
+) -> Result<WhitelistAuditEvent, ContractRegistryError> {
+    let event = WhitelistAuditEvent::new(actor, action, contract_id);
+    tracing::info!(
+        actor = %event.actor,
+        action = %event.action,
+        contract_id = %event.contract_id,
+        timestamp = %event.timestamp,
+        "contract whitelist changed"
+    );
+    if let Some(sink) = sink {
+        sink.append(&event)?;
+    }
+    Ok(event)
+}
 
 /// A single whitelist entry: a known-good contract and the SHA-256 hash of
 /// its deployed WASM bytecode (lowercase hex).
@@ -38,6 +164,7 @@ pub enum RegisterMode {
 pub struct ContractRegister {
     entries: HashMap<String, String>,
     mode: RegisterMode,
+    audit_sink: Option<AuditLogSink>,
 }
 
 impl Default for ContractRegister {
@@ -45,6 +172,7 @@ impl Default for ContractRegister {
         Self {
             entries: HashMap::new(),
             mode: RegisterMode::Unconfigured,
+            audit_sink: None,
         }
     }
 }
@@ -57,7 +185,20 @@ impl ContractRegister {
                 .map(|(id, hash)| (id, hash.to_lowercase()))
                 .collect(),
             mode: RegisterMode::Configured,
+            audit_sink: None,
         }
+    }
+
+    /// Attach an append-only audit sink to this register. Every subsequent
+    /// whitelist addition or removal is written to it.
+    pub fn with_audit_sink(mut self, sink: AuditLogSink) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
+
+    /// The configured audit sink, if any.
+    pub fn audit_sink(&self) -> Option<&AuditLogSink> {
+        self.audit_sink.as_ref()
     }
 
     /// The configuration mode of this register.
@@ -83,6 +224,17 @@ impl ContractRegister {
         contract_id: impl Into<String>,
         wasm_hash: impl Into<String>,
     ) -> Result<(), ContractRegistryError> {
+        self.register_as(SYSTEM_ACTOR, contract_id, wasm_hash)
+    }
+
+    /// Register a single contract in the whitelist on behalf of `actor`,
+    /// emitting a structured audit event for the addition.
+    pub fn register_as(
+        &mut self,
+        actor: impl Into<String>,
+        contract_id: impl Into<String>,
+        wasm_hash: impl Into<String>,
+    ) -> Result<(), ContractRegistryError> {
         let contract_id = contract_id.into();
 
         if contract_id.trim().is_empty() {
@@ -96,8 +248,40 @@ impl ContractRegister {
             });
         }
         self.entries
-            .insert(contract_id, wasm_hash.into().to_lowercase());
+            .insert(contract_id.clone(), wasm_hash.into().to_lowercase());
+        emit_audit_event(
+            self.audit_sink.as_ref(),
+            &actor.into(),
+            ACTION_WHITELIST_ADD,
+            &contract_id,
+        )?;
         Ok(())
+    }
+
+    /// Remove a contract from the whitelist on behalf of `actor`, emitting a
+    /// structured audit event for the removal. Returns the removed hash, or
+    /// `None` if the contract was not whitelisted.
+    pub fn remove_as(
+        &mut self,
+        actor: impl Into<String>,
+        contract_id: &str,
+    ) -> Result<Option<String>, ContractRegistryError> {
+        let removed = self.entries.remove(contract_id);
+        if removed.is_some() {
+            emit_audit_event(
+                self.audit_sink.as_ref(),
+                &actor.into(),
+                ACTION_WHITELIST_REMOVE,
+                contract_id,
+            )?;
+        }
+        Ok(removed)
+    }
+
+    /// Remove a contract from the whitelist, attributing the change to
+    /// [`SYSTEM_ACTOR`].
+    pub fn remove(&mut self, contract_id: &str) -> Result<Option<String>, ContractRegistryError> {
+        self.remove_as(SYSTEM_ACTOR, contract_id)
     }
 
     /// Parse a whitelist from a JSON array of `{"contract_id", "wasm_hash"}`
@@ -127,6 +311,7 @@ impl ContractRegister {
         let mut register = Self {
             entries: HashMap::new(),
             mode: RegisterMode::Configured,
+            audit_sink: None,
         };
         for entry in entries {
             register.register(entry.contract_id, entry.wasm_hash)?;
@@ -205,6 +390,7 @@ impl ContractRegister {
 pub struct PersistentContractRegister {
     register: ContractRegister,
     pool: SqlitePool,
+    audit_sink: Option<AuditLogSink>,
 }
 
 impl PersistentContractRegister {
@@ -217,9 +403,11 @@ impl PersistentContractRegister {
         pool: SqlitePool,
         seeds: ContractRegister,
     ) -> Result<Self, ContractRegistryError> {
+        let audit_sink = seeds.audit_sink.clone();
         let mut this = Self {
             register: seeds,
             pool,
+            audit_sink,
         };
         this.ensure_schema().await?;
 
@@ -242,6 +430,19 @@ impl PersistentContractRegister {
         Ok(this)
     }
 
+    /// Attach an append-only audit sink to this register. Every subsequent
+    /// whitelist addition or removal is written to it.
+    pub fn with_audit_sink(mut self, sink: AuditLogSink) -> Self {
+        self.audit_sink = Some(sink.clone());
+        self.register = self.register.with_audit_sink(sink);
+        self
+    }
+
+    /// The configured audit sink, if any.
+    pub fn audit_sink(&self) -> Option<&AuditLogSink> {
+        self.audit_sink.as_ref()
+    }
+
     /// Connect to `database_url` (creating the database file if missing) and
     /// open a persistent register seeded with the static whitelist.
     pub async fn connect(
@@ -262,11 +463,24 @@ impl PersistentContractRegister {
         contract_id: impl Into<String>,
         wasm_hash: impl Into<String>,
     ) -> Result<(), ContractRegistryError> {
+        self.register_as(SYSTEM_ACTOR, contract_id, wasm_hash).await
+    }
+
+    /// Register `contract_id` write-through on behalf of `actor`, emitting a
+    /// structured audit event for the addition.
+    pub async fn register_as(
+        &mut self,
+        actor: impl Into<String>,
+        contract_id: impl Into<String>,
+        wasm_hash: impl Into<String>,
+    ) -> Result<(), ContractRegistryError> {
+        let actor = actor.into();
         let contract_id = contract_id.into();
         let wasm_hash = wasm_hash.into().to_lowercase();
 
         // Reuse the in-memory register's conflict semantics.
-        self.register.register(contract_id.clone(), wasm_hash.clone())?;
+        self.register
+            .register_as(actor.clone(), contract_id.clone(), wasm_hash.clone())?;
 
         sqlx::query(
             r#"
@@ -281,7 +495,60 @@ impl PersistentContractRegister {
         .await
         .map_err(Self::persistence_error)?;
 
+        // The in-memory register already emitted the event when it had a sink;
+        // emit here too when the sink lives only on the persistent wrapper.
+        if self.register.audit_sink().is_none() {
+            emit_audit_event(
+                self.audit_sink.as_ref(),
+                &actor,
+                ACTION_WHITELIST_ADD,
+                &contract_id,
+            )?;
+        }
+
         Ok(())
+    }
+
+    /// Remove `contract_id` from the whitelist on behalf of `actor`, deleting
+    /// the persisted row and emitting a structured audit event.
+    pub async fn remove_as(
+        &mut self,
+        actor: impl Into<String>,
+        contract_id: &str,
+    ) -> Result<Option<String>, ContractRegistryError> {
+        let actor = actor.into();
+        let removed = self.register.remove_as(actor.clone(), contract_id)?;
+
+        sqlx::query(
+            r#"
+            DELETE FROM contract_whitelist
+            WHERE contract_id = ?1
+            "#,
+        )
+        .bind(contract_id)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::persistence_error)?;
+
+        if removed.is_some() && self.register.audit_sink().is_none() {
+            emit_audit_event(
+                self.audit_sink.as_ref(),
+                &actor,
+                ACTION_WHITELIST_REMOVE,
+                contract_id,
+            )?;
+        }
+
+        Ok(removed)
+    }
+
+    /// Remove `contract_id` from the whitelist, attributing the change to
+    /// [`SYSTEM_ACTOR`].
+    pub async fn remove(
+        &mut self,
+        contract_id: &str,
+    ) -> Result<Option<String>, ContractRegistryError> {
+        self.remove_as(SYSTEM_ACTOR, contract_id).await
     }
 
     /// The underlying in-memory whitelist, e.g. to pass to [`verify_bytecode`].
@@ -354,6 +621,9 @@ pub enum ContractRegistryError {
     /// A read or write against the SQLite-backed whitelist failed.
     #[error("contract registry persistence failed: {0}")]
     Persistence(String),
+    /// Writing to the append-only audit log sink failed.
+    #[error("contract registry audit log failed: {0}")]
+    Audit(String),
 }
 
 /// Fetches a contract's live WASM bytecode so it can be hashed and compared
@@ -688,5 +958,72 @@ mod tests {
             .await
             .expect("reopen persistent register");
         assert_eq!(reopened.expected_hash("CSEED"), Some("aa"));
+    }
+
+    fn temp_audit_path(name: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "contract_registry_audit_{name}_{}_{}.jsonl",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        path
+    }
+
+    #[test]
+    fn register_and_remove_emit_audit_events_to_the_sink() {
+        let path = temp_audit_path("in_memory");
+        let sink = AuditLogSink::new(&path);
+        let mut registry = ContractRegister::default().with_audit_sink(sink.clone());
+
+        registry
+            .register_as("admin-1", "CAUDIT", "DEADBEEF")
+            .expect("registration succeeds");
+        registry
+            .remove_as("admin-2", "CAUDIT")
+            .expect("removal succeeds");
+
+        let events = sink.read_all().expect("audit log readable");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].actor, "admin-1");
+        assert_eq!(events[0].action, ACTION_WHITELIST_ADD);
+        assert_eq!(events[0].contract_id, "CAUDIT");
+        assert!(!events[0].timestamp.is_empty());
+        assert_eq!(events[1].actor, "admin-2");
+        assert_eq!(events[1].action, ACTION_WHITELIST_REMOVE);
+        assert_eq!(events[1].contract_id, "CAUDIT");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn persistent_register_emits_audit_events_for_add_and_remove() {
+        let pool = in_memory_pool().await;
+        let path = temp_audit_path("persistent");
+        let sink = AuditLogSink::new(&path);
+        let mut register = PersistentContractRegister::new(pool, seeds())
+            .await
+            .expect("open persistent register")
+            .with_audit_sink(sink.clone());
+
+        register
+            .register_as("admin-1", "CDYNAMIC", "CAFEBABE")
+            .await
+            .expect("dynamic registration persists");
+        register
+            .remove_as("admin-1", "CDYNAMIC")
+            .await
+            .expect("removal succeeds");
+
+        assert_eq!(register.expected_hash("CDYNAMIC"), None);
+
+        let events = sink.read_all().expect("audit log readable");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].action, ACTION_WHITELIST_ADD);
+        assert_eq!(events[0].actor, "admin-1");
+        assert_eq!(events[1].action, ACTION_WHITELIST_REMOVE);
+        assert_eq!(events[1].contract_id, "CDYNAMIC");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

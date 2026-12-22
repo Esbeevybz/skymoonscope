@@ -41,6 +41,16 @@ pub enum AppError {
     /// (e.g. an expired share link).
     #[error("Gone: {0}")]
     Gone(String),
+
+    /// HTTP 504 Gateway Timeout — a simulation exceeded its deadline. Callers
+    /// may safely retry this condition.
+    #[error("Simulation timed out: {0}")]
+    SimulationTimeout(String),
+
+    /// HTTP 422 Unprocessable Entity — the contract panicked during
+    /// simulation. This is a terminal condition and should not be retried.
+    #[error("Contract panicked: {0}")]
+    ContractPanic(String),
 }
 
 /// RFC 7807 "Problem Details for HTTP APIs" response body.
@@ -71,6 +81,8 @@ impl AppError {
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Gone(_) => StatusCode::GONE,
+            Self::SimulationTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            Self::ContractPanic(_) => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 
@@ -82,6 +94,8 @@ impl AppError {
             Self::Unauthorized(_) => "unauthorized",
             Self::TooManyRequests(_) => "too-many-requests",
             Self::Gone(_) => "gone",
+            Self::SimulationTimeout(_) => "simulation-timeout",
+            Self::ContractPanic(_) => "contract-panic",
         }
     }
 
@@ -93,6 +107,8 @@ impl AppError {
             Self::Unauthorized(_) => "Unauthorized",
             Self::TooManyRequests(_) => "Too Many Requests",
             Self::Gone(_) => "Gone",
+            Self::SimulationTimeout(_) => "Simulation Timeout",
+            Self::ContractPanic(_) => "Contract Panic",
         }
     }
 }
@@ -187,11 +203,19 @@ impl From<SimulationError> for AppError {
                 AppError::BadRequest(format!("Base64 decode error: {}", e))
             }
 
-            // Server errors (HTTP 500)
-            SimulationError::Cancelled => {
-                AppError::Internal("Simulation request cancelled".to_string())
+            // Deadline-exceeded conditions are retryable and surfaced with a
+            // dedicated error code so callers can distinguish them from
+            // generic internal failures.
+            SimulationError::NodeTimeout | SimulationError::Timeout => {
+                AppError::SimulationTimeout("RPC request timed out".to_string())
             }
-            SimulationError::NodeTimeout => AppError::Internal("RPC request timed out".to_string()),
+
+            // Host-reported contract panics are terminal: the same inputs will
+            // panic again, so callers must not retry. The panic message is
+            // preserved in the response detail.
+            SimulationError::ContractPanic { message } => AppError::ContractPanic(message),
+
+            // Server errors (HTTP 500)
             SimulationError::RpcRequestFailed(msg) => {
                 AppError::Internal(format!("RPC request failed: {}", msg))
             }
