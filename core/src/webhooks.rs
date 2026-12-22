@@ -440,14 +440,15 @@ async fn deliver(
         attempts = attempt;
         let timestamp = Utc::now().timestamp().to_string();
         let signature = sign(&subscription.signing_secret, &timestamp, &body);
-        let response = client
+        let request = client
             .post(subscription.callback_url.clone())
             .header("content-type", JSON_CONTENT_TYPE)
             .header(DELIVERY_HEADER, delivery_id.to_string())
             .header(TIMESTAMP_HEADER, &timestamp)
             .header(SIGNATURE_HEADER, format!("sha256={signature}"))
             .timeout(config.request_timeout)
-            .body(body.clone())
+            .body(body.clone());
+        let response = crate::trace_propagation::with_traceparent(request)
             .send()
             .await;
 

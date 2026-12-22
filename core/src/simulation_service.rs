@@ -10,6 +10,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_ZSCORE_THRESHOLD: f64 = 2.0;
 const DEFAULT_SHIFT_THRESHOLD: f64 = 0.10;
@@ -222,6 +223,14 @@ pub struct ConcurrencyPermit {
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 impl ConcurrencyPermit {
     /// The API key this permit was issued for.
     pub fn api_key(&self) -> &str {
@@ -365,8 +374,28 @@ impl SimulationService {
         api_key: &str,
         metric: SimulationMetric,
     ) -> Result<AnalysisResult, AppError> {
+        self.record_and_analyze_for_key_with_cancellation(
+            api_key,
+            metric,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Record and analyze a metric using a caller-owned cancellation token.
+    ///
+    /// The token is observed by the worker-pool task, so abandoning the
+    /// request releases its worker slot instead of leaving detached work
+    /// running to completion.
+    pub async fn record_and_analyze_for_key_with_cancellation(
+        &self,
+        api_key: &str,
+        metric: SimulationMetric,
+        cancellation: CancellationToken,
+    ) -> Result<AnalysisResult, AppError> {
         let _permit = self.limiter.try_acquire(api_key)?;
-        self.dispatch_to_worker_pool(metric).await
+        let _cancel_on_drop = CancelOnDrop(cancellation.clone());
+        self.dispatch_to_worker_pool(metric, cancellation).await
     }
 
     /// Dispatch a simulation request to the fixed-size worker pool instead of
@@ -374,10 +403,19 @@ impl SimulationService {
     async fn dispatch_to_worker_pool(
         &self,
         metric: SimulationMetric,
+        cancellation: CancellationToken,
     ) -> Result<AnalysisResult, AppError> {
         let service = self.clone();
         self.worker_pool
-            .spawn(async move { service.record_and_analyze(metric).await })
+            .spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Err(AppError::Internal(
+                        "Simulation request cancelled".to_string(),
+                    )),
+                    result = service.record_and_analyze(metric) => result,
+                }
+            })
             .await
             .map_err(|err| match err {
                 TaskQueueError::Full => AppError::TooManyRequests(
@@ -679,7 +717,12 @@ impl SimulationService {
         });
 
         let client = Client::new();
-        if let Err(err) = client.post(url).json(&payload).send().await {
+        if let Err(err) = crate::trace_propagation::with_traceparent(
+            client.post(url).json(&payload),
+        )
+        .send()
+        .await
+        {
             eprintln!("[ALERT] Failed to send webhook notification: {err}");
         }
     }
@@ -1076,6 +1119,35 @@ mod tests {
             .await
             .expect("simulation should run through the pool");
         assert!(!result.has_historical_baseline);
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_task_releases_its_permit_promptly() {
+        let db_path = TempDbPath::new("cancelled_worker_task_releases_permit");
+        let service = SimulationService::new_with_limit(&db_path.0, None, 1)
+            .await
+            .expect("initialize simulation service")
+            .with_worker_pool_size(1);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            service.record_and_analyze_for_key_with_cancellation(
+                "key-a",
+                metric("token", "mint", "hash-a", 1, 1, 1),
+                cancellation,
+            ),
+        )
+        .await
+        .expect("cancelled simulation should finish promptly");
+        assert!(matches!(cancelled, Err(AppError::Internal(message)) if message.contains("cancelled")));
+        assert_eq!(service.in_flight_simulations("key-a"), 0);
+
+        service
+            .record_and_analyze_for_key("key-a", metric("token", "mint", "hash-a", 1, 1, 1))
+            .await
+            .expect("worker slot should be reusable after cancellation");
     }
 
     #[tokio::test]

@@ -758,7 +758,10 @@ pub async fn emit_sys_alarm(webhook_url: Option<&str>, payload: &SysAlarmEvent) 
         }
     };
 
-    match client.post(url).json(payload).send().await {
+    match crate::trace_propagation::with_traceparent(client.post(url).json(payload))
+        .send()
+        .await
+    {
         Ok(response) if response.status().is_success() => {}
         Ok(response) => {
             warn!(

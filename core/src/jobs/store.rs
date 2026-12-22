@@ -102,12 +102,17 @@ impl JobQueue {
     }
 
     async fn run_migrations(pool: &DbPool) -> Result<(), JobError> {
-        let migration_sql = include_str!("../../migrations/001_create_jobs_table.sql");
+        let migrations = [
+            include_str!("../../migrations/001_create_jobs_table.sql"),
+            include_str!("../../migrations/008_jobs_status_index.sql"),
+        ];
 
-        for statement in migration_sql.split(';') {
-            let stmt = statement.trim();
-            if !stmt.is_empty() {
-                pool.execute(stmt).await?;
+        for migration in migrations {
+            for statement in migration.split(';') {
+                let stmt = statement.trim();
+                if !stmt.is_empty() {
+                    pool.execute(stmt).await?;
+                }
             }
         }
 
@@ -923,6 +928,36 @@ mod tests {
             .unwrap();
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].status, JobStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn jobs_status_index_is_used_for_status_filter() {
+        let pool = sqlite_pool_with_jobs_table().await;
+        sqlx::query(include_str!("../../migrations/008_jobs_status_index.sql"))
+            .execute(&pool)
+            .await
+            .expect("apply jobs status index migration");
+
+        for index in 0..500 {
+            let status = if index % 20 == 0 {
+                "pending"
+            } else {
+                "completed"
+            };
+            insert_job(&pool, &JobType::Analyze, status, &analyze_payload("CABC")).await;
+        }
+
+        let plan: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN QUERY PLAN SELECT * FROM jobs WHERE status = 'pending'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("explain pending-job query");
+
+        assert!(
+            plan.iter().any(|entry| entry.contains("idx_jobs_status")),
+            "expected status index in SQLite query plan, got {plan:?}"
+        );
     }
 
     #[tokio::test]

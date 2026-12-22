@@ -188,6 +188,9 @@ impl From<SimulationError> for AppError {
             }
 
             // Server errors (HTTP 500)
+            SimulationError::Cancelled => {
+                AppError::Internal("Simulation request cancelled".to_string())
+            }
             SimulationError::NodeTimeout => AppError::Internal("RPC request timed out".to_string()),
             SimulationError::RpcRequestFailed(msg) => {
                 AppError::Internal(format!("RPC request failed: {}", msg))
