@@ -655,6 +655,8 @@ pub(crate) struct AppMetrics {
     job_queue_depth: prometheus::GaugeVec,
     /// Persisted dead-letter fee records still awaiting operator recovery.
     dead_letter_fee_records_unprocessed: IntGauge,
+    /// Current number of rows in the shared-results table.
+    pub(crate) shared_results_rows: IntGauge,
 }
 
 impl AppMetrics {
@@ -748,6 +750,10 @@ impl AppMetrics {
             "dead_letter_fee_records_unprocessed",
             "Persisted dead-letter fee records awaiting operator recovery",
         )?;
+        let shared_results_rows = IntGauge::new(
+            "shared_results_rows",
+            "Current number of rows in the shared-results table",
+        )?;
 
         registry.register(Box::new(simulation_latency_seconds.clone()))?;
         registry.register(Box::new(rpc_error_count_total.clone()))?;
@@ -761,6 +767,7 @@ impl AppMetrics {
         registry.register(Box::new(indexing_errors_total.clone()))?;
         registry.register(Box::new(job_queue_depth.clone()))?;
         registry.register(Box::new(dead_letter_fee_records_unprocessed.clone()))?;
+        registry.register(Box::new(shared_results_rows.clone()))?;
 
         Ok(Self {
             registry,
@@ -776,6 +783,7 @@ impl AppMetrics {
             indexing_errors_total,
             job_queue_depth,
             dead_letter_fee_records_unprocessed,
+            shared_results_rows,
         })
     }
 }
