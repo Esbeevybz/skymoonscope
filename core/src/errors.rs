@@ -31,6 +31,9 @@ pub enum AppError {
     #[error("Bad request: {0}")]
     BadRequest(String),
 
+    #[error("Function Not Found: {0}")]
+    UnprocessableEntity(String),
+
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
 
@@ -78,6 +81,7 @@ impl AppError {
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Gone(_) => StatusCode::GONE,
@@ -91,6 +95,7 @@ impl AppError {
             Self::Internal(_) => "internal-server-error",
             Self::NotFound(_) => "not-found",
             Self::BadRequest(_) => "bad-request",
+            Self::UnprocessableEntity(_) => "function-not-found",
             Self::Unauthorized(_) => "unauthorized",
             Self::TooManyRequests(_) => "too-many-requests",
             Self::Gone(_) => "gone",
@@ -104,6 +109,7 @@ impl AppError {
             Self::Internal(_) => "Internal Server Error",
             Self::NotFound(_) => "Not Found",
             Self::BadRequest(_) => "Bad Request",
+            Self::UnprocessableEntity(_) => "Function Not Found",
             Self::Unauthorized(_) => "Unauthorized",
             Self::TooManyRequests(_) => "Too Many Requests",
             Self::Gone(_) => "Gone",
@@ -193,6 +199,13 @@ impl From<SimulationError> for AppError {
             SimulationError::InvalidContract(msg) => {
                 AppError::BadRequest(format!("Invalid contract: {}", msg))
             }
+            SimulationError::FunctionNotFound {
+                function_name,
+                available_functions,
+            } => AppError::UnprocessableEntity(format!(
+                "Function '{function_name}' is not exported. Available functions: {}",
+                available_functions.join(", ")
+            )),
             SimulationError::ParseError(e) => {
                 AppError::BadRequest(format!("Argument parse error: {}", e))
             }
@@ -258,5 +271,21 @@ impl From<ComparisonError> for AppError {
             }
             ComparisonError::Simulation(inner) => AppError::from(inner),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_function_maps_to_http_422_with_available_exports() {
+        let error = AppError::from(SimulationError::FunctionNotFound {
+            function_name: "missing".into(),
+            available_functions: vec!["hello".into(), "transfer".into()],
+        });
+        assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.title(), "Function Not Found");
+        assert!(error.to_string().contains("hello, transfer"));
     }
 }

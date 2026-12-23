@@ -33,6 +33,9 @@ pub enum FeeStoreError {
 
     #[error("Invalid data: {0}")]
     InvalidData(String),
+
+    #[error("Leader fencing token rejected: {0}")]
+    FencedOut(String),
 }
 
 /// Historical fee sample from a ledger header
@@ -134,6 +137,15 @@ impl FeeStore {
             .connect_with(options)
             .await?;
 
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS leader_fence_tokens (
+                service TEXT PRIMARY KEY,
+                fencing_token BIGINT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
         Ok(Self { pool })
     }
 
@@ -180,6 +192,97 @@ impl FeeStore {
         .execute(&self.pool)
         .await?;
 
+        Ok(())
+    }
+
+    /// Register a leader's token before it starts a protected collection
+    /// cycle. Older tokens cannot replace a token already observed here.
+    pub async fn advance_leader_fencing_token(
+        &self,
+        service: &str,
+        fencing_token: u64,
+    ) -> Result<bool, FeeStoreError> {
+        let fencing_token = i64::try_from(fencing_token)
+            .map_err(|_| FeeStoreError::InvalidData("Fencing token exceeds SQLite range".into()))?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS leader_fence_tokens (
+                service TEXT PRIMARY KEY,
+                fencing_token BIGINT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO leader_fence_tokens (service, fencing_token)
+             VALUES (?1, ?2)
+             ON CONFLICT(service) DO UPDATE SET fencing_token = excluded.fencing_token
+             WHERE excluded.fencing_token > leader_fence_tokens.fencing_token",
+        )
+        .bind(service)
+        .bind(fencing_token)
+        .execute(&mut *transaction)
+        .await?;
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT fencing_token FROM leader_fence_tokens WHERE service = ?1",
+        )
+        .bind(service)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(current == Some(fencing_token))
+    }
+
+    /// Upsert a fee sample only while `fencing_token` is the latest token
+    /// registered for `service`.
+    pub async fn upsert_ledger_sample_fenced(
+        &self,
+        sample: &LedgerFeeSample,
+        service: &str,
+        fencing_token: u64,
+    ) -> Result<(), FeeStoreError> {
+        let fencing_token = i64::try_from(fencing_token)
+            .map_err(|_| FeeStoreError::InvalidData("Fencing token exceeds SQLite range".into()))?;
+        let mut transaction = self.pool.begin().await?;
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT fencing_token FROM leader_fence_tokens WHERE service = ?1",
+        )
+        .bind(service)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if current != Some(fencing_token) {
+            return Err(FeeStoreError::FencedOut(format!(
+                "{service}: supplied {fencing_token}, current {current:?}"
+            )));
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO ledger_fee_samples (
+                ledger_sequence, collected_at, base_reserve, base_fee,
+                max_fee, fee_charged, transaction_count, ledger_close_time
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(ledger_sequence) DO UPDATE SET
+                collected_at = excluded.collected_at,
+                base_reserve = excluded.base_reserve,
+                base_fee = excluded.base_fee,
+                max_fee = excluded.max_fee,
+                fee_charged = excluded.fee_charged,
+                transaction_count = excluded.transaction_count,
+                ledger_close_time = excluded.ledger_close_time
+            "#,
+        )
+        .bind(sample.ledger_sequence)
+        .bind(sample.collected_at)
+        .bind(sample.base_reserve)
+        .bind(sample.base_fee)
+        .bind(sample.max_fee)
+        .bind(sample.fee_charged)
+        .bind(sample.transaction_count)
+        .bind(sample.ledger_close_time)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -362,6 +465,60 @@ impl FeeStore {
         .execute(&self.pool)
         .await?;
 
+        Ok(result.last_insert_rowid())
+    }
+
+    /// Persist an overflowed dead-letter record only while the caller still
+    /// holds the latest registered leader fencing token.
+    pub async fn insert_dead_letter_record_fenced(
+        &self,
+        sample: &LedgerFeeSample,
+        attempts: usize,
+        last_error: &str,
+        enqueued_at: DateTime<Utc>,
+        dropped_at: DateTime<Utc>,
+        service: &str,
+        fencing_token: u64,
+    ) -> Result<i64, FeeStoreError> {
+        let fencing_token = i64::try_from(fencing_token)
+            .map_err(|_| FeeStoreError::InvalidData("Fencing token exceeds SQLite range".into()))?;
+        let mut transaction = self.pool.begin().await?;
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT fencing_token FROM leader_fence_tokens WHERE service = ?1",
+        )
+        .bind(service)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if current != Some(fencing_token) {
+            return Err(FeeStoreError::FencedOut(format!(
+                "{service}: supplied {fencing_token}, current {current:?}"
+            )));
+        }
+        let result = sqlx::query(
+            r#"
+            INSERT INTO dead_letter_fee_records (
+                ledger_sequence, collected_at, base_reserve, base_fee,
+                max_fee, fee_charged, transaction_count, ledger_close_time,
+                attempts, last_error, enqueued_at, dropped_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "#,
+        )
+        .bind(sample.ledger_sequence)
+        .bind(sample.collected_at)
+        .bind(sample.base_reserve)
+        .bind(sample.base_fee)
+        .bind(sample.max_fee)
+        .bind(sample.fee_charged)
+        .bind(sample.transaction_count)
+        .bind(sample.ledger_close_time)
+        .bind(attempts as i64)
+        .bind(last_error)
+        .bind(enqueued_at)
+        .bind(dropped_at)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
         Ok(result.last_insert_rowid())
     }
 
@@ -561,6 +718,61 @@ mod tests {
         }
 
         assert_eq!(errors, 0, "expected zero DatabaseLocked errors under concurrent writes");
+    }
+
+    #[tokio::test]
+    async fn stale_fencing_token_cannot_write_fee_sample() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite pool");
+        sqlx::query(
+            "CREATE TABLE ledger_fee_samples (
+                ledger_sequence BIGINT PRIMARY KEY,
+                collected_at TEXT NOT NULL,
+                base_reserve BIGINT NOT NULL,
+                base_fee BIGINT NOT NULL,
+                max_fee BIGINT NOT NULL,
+                fee_charged BIGINT NOT NULL,
+                transaction_count INTEGER NOT NULL,
+                ledger_close_time TEXT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .expect("create fee samples table");
+        let store = FeeStore::new(pool);
+        assert!(store
+            .advance_leader_fencing_token("fee_collector", 2)
+            .await
+            .expect("register current token"));
+        assert!(!store
+            .advance_leader_fencing_token("fee_collector", 1)
+            .await
+            .expect("reject stale token"));
+
+        let sample = LedgerFeeSample {
+            ledger_sequence: 12,
+            collected_at: Utc::now(),
+            base_reserve: 100,
+            base_fee: 100,
+            max_fee: 1000,
+            fee_charged: 100,
+            transaction_count: 1,
+            ledger_close_time: Utc::now(),
+        };
+        assert!(matches!(
+            store
+                .upsert_ledger_sample_fenced(&sample, "fee_collector", 1)
+                .await,
+            Err(FeeStoreError::FencedOut(_))
+        ));
+        store
+            .upsert_ledger_sample_fenced(&sample, "fee_collector", 2)
+            .await
+            .expect("current leader writes successfully");
+        assert_eq!(store.get_sample_count().await.expect("count"), 1);
     }
 
     #[test]

@@ -102,6 +102,9 @@ fn test_root_update() {
 
     let retrieved = client.get_root(&block_height).unwrap();
     assert_eq!(retrieved, root);
+
+    let duplicate = client.try_update_root(&block_height, &root);
+    assert!(duplicate.is_err(), "duplicate root submissions must fail");
 }
 
 #[test]

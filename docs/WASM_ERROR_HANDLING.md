@@ -115,8 +115,10 @@ The backend should return errors in this format for best UI integration:
 
 ```json
 {
-  "error": "BAD_REQUEST",
-  "message": "Invalid base64 WASM data: unexpected character at line 1"
+  "type": "https://skymoonscope.dev/errors/function-not-found",
+  "title": "Function Not Found",
+  "status": 422,
+  "detail": "Function 'missing' is not exported. Available functions: hello, transfer"
 }
 ```
 
@@ -135,6 +137,7 @@ or with a more specific message:
 |--------|---------|---------|
 | 400 | Invalid WASM file | Malformed binary, invalid encoding |
 | 401 | Unauthorized | User not authenticated |
+| 422 | Function not found | Requested function is not in the WASM export table; response lists available functions |
 | 413 | File too large | WASM exceeds size limits |
 | 500 | Server error | Analysis failed, check logs |
 | 503 | Service unavailable | Backend temporarily down |

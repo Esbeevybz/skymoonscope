@@ -19,12 +19,12 @@ use soroban_sdk::xdr::{
     Preconditions, ReadXdr, SequenceNumber, SignatureHint, TimeBounds, TimePoint, Transaction,
     TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
 };
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use stellar_strkey::Strkey;
 use utoipa::ToSchema;
+use redis::Client as RedisClient;
 
 const CHALLENGE_EXPIRY_SECS: u64 = 300;
 const JWT_EXPIRY_SECS: u64 = 86400;
@@ -41,9 +41,8 @@ pub struct AuthState {
     /// Emergency pause flag for message verification.
     /// When true, all verification endpoints reject requests.
     pub emergency_verification_paused: Arc<AtomicBool>,
-    /// Server-side store of issued challenge nonces, keyed by client public key.
-    /// Maps client pubkey -> (nonce bytes, expiry timestamp in seconds).
-    pub challenges: Mutex<HashMap<[u8; 32], (Vec<u8>, u64)>>,
+    /// Redis store for issued challenge nonces, shared across server instances.
+    challenges: RedisClient,
 }
 
 impl AuthState {
@@ -52,6 +51,7 @@ impl AuthState {
         sep10_seed: Option<[u8; 32]>,
         network_passphrase: String,
         emergency_verification_paused: bool,
+        redis_url: &str,
     ) -> Self {
         let seed = match sep10_seed {
             Some(seed) => seed,
@@ -63,6 +63,8 @@ impl AuthState {
         };
         let signing_key = SigningKey::from_bytes(&seed);
         let server_public_key = signing_key.verifying_key().to_bytes();
+        let challenges =
+            RedisClient::open(redis_url).expect("Invalid Redis URL for auth challenge storage");
 
         let priv_key = if let Some(pem) = jwt_private_key_pem {
             RsaPrivateKey::from_pkcs8_pem(&pem).expect("Invalid RSA Private Key PEM")
@@ -93,7 +95,7 @@ impl AuthState {
             server_public_key,
             network_passphrase,
             emergency_verification_paused: Arc::new(AtomicBool::new(emergency_verification_paused)),
-            challenges: Mutex::new(HashMap::new()),
+            challenges,
         }
     }
 
@@ -200,7 +202,7 @@ fn tx_hash(tx: &Transaction, net_id: &[u8; 32]) -> Result<[u8; 32], AppError> {
     Ok(h.finalize().into())
 }
 
-fn build_challenge_envelope(
+async fn build_challenge_envelope(
     state: &AuthState,
     client_pubkey: &[u8; 32],
 ) -> Result<String, AppError> {
@@ -209,17 +211,6 @@ fn build_challenge_envelope(
     let mut nonce = [0u8; 48];
     rand::thread_rng().fill_bytes(&mut nonce);
     let nonce_value = BASE64.encode(nonce);
-
-    // Record the issued nonce server-side so it can be verified (and consumed) later.
-    {
-        let mut challenges = state
-            .challenges
-            .lock()
-            .map_err(|_| AppError::Internal("Challenge store lock poisoned".into()))?;
-        // Opportunistically purge expired entries.
-        challenges.retain(|_, (_, expiry)| *expiry >= now);
-        challenges.insert(*client_pubkey, (nonce.to_vec(), now + CHALLENGE_EXPIRY_SECS));
-    }
 
     let data_name = format!("{WEB_AUTH_DOMAIN} auth");
     let manage_data = ManageDataOp {
@@ -280,10 +271,28 @@ fn build_challenge_envelope(
         .to_xdr(Limits::none())
         .map_err(|e| AppError::Internal(format!("XDR encode error: {e}")))?;
 
+    let key = format!("auth:challenge:{}", hex::encode(client_pubkey));
+    let mut conn = state
+        .challenges
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|error| AppError::Internal(format!("Challenge store unavailable: {error}")))?;
+    let stored: Result<(), redis::RedisError> = redis::cmd("SET")
+        .arg(key)
+        .arg(nonce.as_slice())
+        .arg("EX")
+        .arg(CHALLENGE_EXPIRY_SECS)
+        .query_async(&mut conn)
+        .await;
+    stored.map_err(|error| AppError::Internal(format!("Failed to persist challenge: {error}")))?;
+
     Ok(BASE64.encode(&xdr))
 }
 
-fn verify_challenge_envelope(state: &AuthState, signed_xdr_b64: &str) -> Result<String, AppError> {
+async fn verify_challenge_envelope(
+    state: &AuthState,
+    signed_xdr_b64: &str,
+) -> Result<String, AppError> {
     let raw = BASE64
         .decode(signed_xdr_b64)
         .map_err(|_| AppError::BadRequest("Invalid base64".into()))?;
@@ -364,32 +373,6 @@ fn verify_challenge_envelope(state: &AuthState, signed_xdr_b64: &str) -> Result<
         _ => return Err(AppError::BadRequest("Expected ManageData operation".into())),
     };
 
-    // Verify the nonce against the server-side store and consume it to prevent replay.
-    {
-        let mut challenges = state
-            .challenges
-            .lock()
-            .map_err(|_| AppError::Internal("Challenge store lock poisoned".into()))?;
-        // Opportunistically purge expired entries.
-        challenges.retain(|_, (_, expiry)| *expiry >= now);
-
-        let (stored_nonce, expiry) = challenges
-            .get(&client_key)
-            .ok_or_else(|| AppError::Unauthorized("No pending challenge for account".into()))?;
-
-        if now > *expiry {
-            challenges.remove(&client_key);
-            return Err(AppError::Unauthorized("Challenge expired".into()));
-        }
-
-        if stored_nonce.as_slice() != nonce_bytes.as_slice() {
-            return Err(AppError::Unauthorized("Challenge nonce mismatch".into()));
-        }
-
-        // Consume the challenge so it cannot be replayed.
-        challenges.remove(&client_key);
-    }
-
     let net_id = network_id(&state.network_passphrase);
     let hash = tx_hash(&inner.tx, &net_id)?;
 
@@ -431,6 +414,31 @@ fn verify_challenge_envelope(state: &AuthState, signed_xdr_b64: &str) -> Result<
     if !client_ok {
         return Err(AppError::Unauthorized(
             "Missing valid client signature".into(),
+        ));
+    }
+
+    let key = format!("auth:challenge:{}", hex::encode(client_key));
+    let mut conn = state
+        .challenges
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|error| AppError::Internal(format!("Challenge store unavailable: {error}")))?;
+    let consumed: i64 = redis::Script::new(
+        r#"
+        if redis.call("GET", KEYS[1]) == ARGV[1] then
+            return redis.call("DEL", KEYS[1])
+        end
+        return 0
+        "#,
+    )
+    .key(key)
+    .arg(nonce_bytes.as_slice())
+    .invoke_async(&mut conn)
+    .await
+    .map_err(|error| AppError::Internal(format!("Failed to verify challenge: {error}")))?;
+    if consumed != 1 {
+        return Err(AppError::Unauthorized(
+            "No pending challenge or challenge nonce mismatch".into(),
         ));
     }
 
@@ -479,7 +487,7 @@ pub async fn challenge_handler(
         _ => return Err(AppError::BadRequest("Expected G... account address".into())),
     };
 
-    let transaction = build_challenge_envelope(&state, &pubkey)?;
+    let transaction = build_challenge_envelope(&state, &pubkey).await?;
 
     Ok(Json(ChallengeResponse {
         transaction,
@@ -508,7 +516,7 @@ pub async fn verify_handler(
         ));
     }
 
-    let token = verify_challenge_envelope(&state, &payload.transaction)?;
+    let token = verify_challenge_envelope(&state, &payload.transaction).await?;
     Ok(Json(VerifyResponse { token }))
 }
 

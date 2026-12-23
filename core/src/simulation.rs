@@ -63,6 +63,12 @@ pub enum SimulationError {
     #[error("Invalid contract: {0}")]
     InvalidContract(String),
 
+    #[error("Function not found: {function_name}. Available functions: {available_functions:?}")]
+    FunctionNotFound {
+        function_name: String,
+        available_functions: Vec<String>,
+    },
+
     #[error("Parse error: {0}")]
     ParseError(#[from] crate::parser::ParserError),
 
@@ -3400,6 +3406,14 @@ pub fn profile_contract(
     use soroban_sdk::testutils::Ledger;
     use soroban_sdk::{Env, Symbol, Val};
 
+    let available_functions = exported_contract_functions(&wasm_bytes)?;
+    if !available_functions.contains(&function_name) {
+        return Err(SimulationError::FunctionNotFound {
+            function_name,
+            available_functions,
+        });
+    }
+
     let env = Env::default();
 
     let version = protocol_version.unwrap_or(22);
@@ -3463,6 +3477,39 @@ pub fn profile_contract(
     })
 }
 
+fn exported_contract_functions(wasm_bytes: &[u8]) -> Result<Vec<String>, SimulationError> {
+    let mut functions = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
+        let payload = payload.map_err(|error| {
+            SimulationError::InvalidContract(format!("Invalid WASM export table: {error}"))
+        })?;
+        if let wasmparser::Payload::ExportSection(exports) = payload {
+            for export in exports {
+                let export = export.map_err(|error| {
+                    SimulationError::InvalidContract(format!(
+                        "Invalid WASM export table: {error}"
+                    ))
+                })?;
+                if export.kind != wasmparser::ExternalKind::Func {
+                    continue;
+                }
+
+                let name = export
+                    .name
+                    .strip_prefix("__contract_fn_")
+                    .unwrap_or(export.name);
+                if name != "call" && !name.starts_with("__") {
+                    functions.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    functions.sort();
+    functions.dedup();
+    Ok(functions)
+}
+
 /// Convert a string argument to a `soroban_sdk::Val` for local invocation.
 ///
 /// Supports: `void`/`()`, `true`/`false`, integers, and falls back to Symbol.
@@ -3501,6 +3548,14 @@ pub fn profile_contract_with_flamegraph(
     use soroban_sdk::testutils::Ledger;
     use soroban_sdk::{Env, Symbol, Val};
     use std::time::Instant;
+
+    let available_functions = exported_contract_functions(&wasm_bytes)?;
+    if !available_functions.contains(&function_name) {
+        return Err(SimulationError::FunctionNotFound {
+            function_name,
+            available_functions,
+        });
+    }
 
     let wasm_size = wasm_bytes.len();
     let start = Instant::now();
@@ -4641,6 +4696,29 @@ mod tests {
         let wasm = minimal_wasm();
         let instr = WasmInstrumenter::new(&wasm).expect("should parse valid WASM");
         assert_eq!(instr.func_names(), &["add"]);
+    }
+
+    #[test]
+    fn profile_contract_rejects_unknown_export_before_host_invocation() {
+        let err = profile_contract(
+            minimal_wasm(),
+            "missing".to_string(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect_err("unknown export must be rejected before invoking the host");
+
+        match err {
+            SimulationError::FunctionNotFound {
+                function_name,
+                available_functions,
+            } => {
+                assert_eq!(function_name, "missing");
+                assert_eq!(available_functions, vec!["add"]);
+            }
+            other => panic!("expected FunctionNotFound, got {other:?}"),
+        }
     }
 
     #[test]

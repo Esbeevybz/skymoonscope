@@ -38,7 +38,6 @@ fn set_leader_lock_held(service: &str, held: bool) {
         .with_label_values(&[service])
         .set(if held { 1.0 } else { 0.0 });
 }
-=======
 
 /// Number of consecutive Redis connection failures after which a `Critical`
 /// `SysAlarm` is emitted (Issue #506).  A single transient blip is tolerated;
@@ -60,6 +59,15 @@ if redis.call("GET", KEYS[1]) == ARGV[1] then
 else
     return 0
 end
+"#;
+
+const ACQUIRE_SCRIPT: &str = r#"
+if redis.call("EXISTS", KEYS[1]) == 1 then
+    return 0
+end
+local fencing_token = redis.call("INCR", KEYS[2])
+redis.call("PSETEX", KEYS[1], ARGV[2], ARGV[1])
+return fencing_token
 "#;
 
 const RENEW_SCRIPT_SHA: &str = "9d70d8566d8043418770b1952c5d93613a3d574f";
@@ -90,6 +98,7 @@ pub struct RedisLeaderLock {
     redis: RedisLockClient,
     key: String,
     token: String,
+    fencing_token: AtomicU64,
     ttl_ms: usize,
     /// How often the lease is proactively renewed before it expires.
     renewal_interval_ms: usize,
@@ -146,6 +155,7 @@ impl RedisLeaderLock {
             redis,
             key: key.into(),
             token: Uuid::new_v4().to_string(),
+            fencing_token: AtomicU64::new(0),
             ttl_ms,
             renewal_interval_ms,
             lease_deadline: std::sync::Mutex::new(None),
@@ -166,6 +176,18 @@ impl RedisLeaderLock {
     /// Number of consecutive Redis connection failures observed.
     pub fn consecutive_connection_failures(&self) -> u64 {
         self.consecutive_connection_failures.load(Ordering::Relaxed)
+    }
+
+    /// Return the current lease's fencing token while its local lease remains
+    /// valid.
+    pub fn fencing_token(&self) -> Option<u64> {
+        let valid = self
+            .lease_deadline
+            .lock()
+            .expect("leader lock deadline mutex poisoned")
+            .is_some_and(|deadline| Instant::now() < deadline);
+        let token = self.fencing_token.load(Ordering::Acquire);
+        (valid && token > 0).then_some(token)
     }
 
     /// Whether the leader lock is degraded, i.e. consecutive Redis connection
@@ -256,7 +278,6 @@ impl RedisLeaderLock {
             "leader lock released"
         );
     }
-=======
 
     /// Override the proactive renewal interval (default: 40% of the TTL).
     ///
@@ -345,7 +366,6 @@ impl RedisLeaderLock {
                 .expect("leader lock renewal mutex poisoned") = None;
             self.mark_released();
         }
-=======
 
         let acquired = match &self.redis {
             RedisLockClient::Standalone(redis) => {
@@ -365,7 +385,6 @@ impl RedisLeaderLock {
                 tracing::warn!(error = %error, "leader lock: Redis acquire/renew failed");
                 return false;
             }
-=======
         };
         if acquired {
             self.update_lease_deadline();
@@ -395,7 +414,6 @@ impl RedisLeaderLock {
         if renewed == 1 {
             return Ok(true);
         }
-=======
 
         let opts = SetOptions::default()
             .conditional_set(ExistenceCheck::NX)
@@ -403,7 +421,6 @@ impl RedisLeaderLock {
         conn.set_options::<_, _, bool>(&self.key, self.token.as_str(), opts)
             .await
     }
-=======
 
     fn update_lease_deadline(&self) {
         let now = Instant::now();
@@ -447,6 +464,7 @@ impl RedisLeaderLock {
             .next_renewal
             .lock()
             .expect("leader lock renewal mutex poisoned") = None;
+        self.fencing_token.store(0, Ordering::Release);
         self.mark_released();
     }
 
@@ -462,7 +480,6 @@ impl RedisLeaderLock {
         Ok(())
     }
 }
-=======
 
 #[cfg(test)]
 mod tests {
@@ -498,4 +515,3 @@ mod tests {
         assert!(matches!(lock.redis, RedisLockClient::Cluster(_)));
     }
 }
-=======
